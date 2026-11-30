@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:audio_service/audio_service.dart';
@@ -8,6 +9,7 @@ import 'package:path/path.dart' as p;
 import 'package:speech_to_text/speech_to_text.dart' as stt;
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:file_picker/file_picker.dart';
 
 late AmbientAudioHandler audioHandler;
 
@@ -24,9 +26,6 @@ Future<void> main() async {
   runApp(const StudyDiaryApp());
 }
 
-// ============================================================================
-// 1. 데이터 모델
-// ============================================================================
 class TodoItem {
   final int id;
   final String date;
@@ -81,9 +80,6 @@ class DiaryResult {
   DiaryResult(this.keywords, this.diary);
 }
 
-// ============================================================================
-// 2. 백그라운드 오디오 핸들러 (화면 꺼져도 빗소리 + 장작 소리 동시 재생)
-// ============================================================================
 class AmbientAudioHandler extends BaseAudioHandler {
   final AudioPlayer _rainPlayer = AudioPlayer();
   final AudioPlayer _firePlayer = AudioPlayer();
@@ -96,14 +92,54 @@ class AmbientAudioHandler extends BaseAudioHandler {
 
   Future<void> _ensureInit() async {
     if (_initialized) return;
-    await _rainPlayer.setAsset('assets/audio/rain.wav');
+    final prefs = await SharedPreferences.getInstance();
+    final customRain = prefs.getString('custom_rain_path');
+    final customFire = prefs.getString('custom_fire_path');
+
+    if (customRain != null && File(customRain).existsSync()) {
+      await _rainPlayer.setFilePath(customRain);
+    } else {
+      await _rainPlayer.setAsset('assets/audio/rain.wav');
+    }
     await _rainPlayer.setLoopMode(LoopMode.one);
     await _rainPlayer.setVolume(rainVolume);
 
-    await _firePlayer.setAsset('assets/audio/fire.wav');
+    if (customFire != null && File(customFire).existsSync()) {
+      await _firePlayer.setFilePath(customFire);
+    } else {
+      await _firePlayer.setAsset('assets/audio/fire.wav');
+    }
     await _firePlayer.setLoopMode(LoopMode.one);
     await _firePlayer.setVolume(fireVolume);
     _initialized = true;
+  }
+
+  Future<void> setCustomRain(String filePath) async {
+    await _ensureInit();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('custom_rain_path', filePath);
+    final wasPlaying = isRainOn;
+    await _rainPlayer.stop();
+    await _rainPlayer.setFilePath(filePath);
+    await _rainPlayer.setLoopMode(LoopMode.one);
+    await _rainPlayer.setVolume(rainVolume);
+    if (wasPlaying) {
+      await _rainPlayer.play();
+    }
+  }
+
+  Future<void> setCustomFire(String filePath) async {
+    await _ensureInit();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('custom_fire_path', filePath);
+    final wasPlaying = isFireOn;
+    await _firePlayer.stop();
+    await _firePlayer.setFilePath(filePath);
+    await _firePlayer.setLoopMode(LoopMode.one);
+    await _firePlayer.setVolume(fireVolume);
+    if (wasPlaying) {
+      await _firePlayer.play();
+    }
   }
 
   Future<void> toggleRain(bool enable) async {
@@ -190,9 +226,6 @@ class AmbientAudioHandler extends BaseAudioHandler {
   }
 }
 
-// ============================================================================
-// 3. SQLite 데이터베이스 (투두 항목별 공부시간 + AI 일기 통합)
-// ============================================================================
 class StudyDiaryDB {
   static Database? _db;
 
@@ -307,9 +340,6 @@ class StudyDiaryDB {
   }
 }
 
-// ============================================================================
-// 4. Gemini API 일기 편집기
-// ============================================================================
 class GeminiDiaryService {
   static const List<String> _models = [
     'gemini-2.5-flash',
@@ -406,9 +436,6 @@ $rawSpeech
   }
 }
 
-// ============================================================================
-// 5. 유틸 함수 & 메인 앱 UI
-// ============================================================================
 String formatDate(DateTime d) =>
     '${d.year}.${d.month.toString().padLeft(2, '0')}.${d.day.toString().padLeft(2, '0')}';
 
@@ -459,26 +486,24 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   int _tabIndex = 0;
   String _selectedDate = formatDate(DateTime.now());
 
-  // 타이머 상태
   List<TodoItem> _todos = [];
   int? _activeTodoId;
   int _baseSeconds = 0;
   DateTime? _sessionStartTime;
   Timer? _uiTimer;
 
-  // 백색소음 상태
   bool _rainOn = false;
   bool _fireOn = false;
   double _rainVol = 0.6;
   double _fireVol = 0.6;
+  String _rainLabel = '빗소리';
+  String _fireLabel = '장작 소리';
 
-  // 캘린더 상태
   int _calYear = DateTime.now().year;
   int _calMonth = DateTime.now().month;
   Map _monthlyTotals = {};
   Map _monthlyDiaries = {};
 
-  // 일기 & STT 상태
   final TextEditingController _rawCtrl = TextEditingController();
   final TextEditingController _diaryCtrl = TextEditingController();
   final TextEditingController _keywordCtrl = TextEditingController();
@@ -492,7 +517,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _loadApiKey();
+    _loadPrefs();
     _loadDateData(_selectedDate);
     _loadCalendarData();
   }
@@ -514,15 +539,42 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _loadApiKey() async {
+  Future<void> _loadPrefs() async {
     final prefs = await SharedPreferences.getInstance();
-    setState(() => _apiKey = prefs.getString('gemini_api_key') ?? '');
+    setState(() {
+      _apiKey = prefs.getString('gemini_api_key') ?? '';
+      _rainLabel = prefs.getString('custom_rain_name') ?? '빗소리';
+      _fireLabel = prefs.getString('custom_fire_name') ?? '장작 소리';
+    });
   }
 
   Future<void> _saveApiKey(String key) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('gemini_api_key', key.trim());
     setState(() => _apiKey = key.trim());
+  }
+
+  Future<void> _pickAudioFile(bool isRain) async {
+    final result = await FilePicker.platform.pickFiles(type: FileType.audio);
+    if (result == null || result.files.single.path == null) return;
+    final path = result.files.single.path!;
+    final name = result.files.single.name;
+    final prefs = await SharedPreferences.getInstance();
+
+    if (isRain) {
+      await audioHandler.setCustomRain(path);
+      await prefs.setString('custom_rain_name', name);
+      setState(() => _rainLabel = name);
+    } else {
+      await audioHandler.setCustomFire(path);
+      await prefs.setString('custom_fire_name', name);
+      setState(() => _fireLabel = name);
+    }
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('음원 변경 완료: $name')),
+      );
+    }
   }
 
   Future<void> _loadDateData(String date) async {
@@ -729,9 +781,6 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     if (res != null) await _saveApiKey(res);
   }
 
-  // --------------------------------------------------------------------------
-  // 탭 1: 타이머 + 빗소리/장작 믹서 + 투두리스트
-  // --------------------------------------------------------------------------
   Widget _buildStudyTab() {
     TodoItem? activeTodo;
     for (final t in _todos) {
@@ -795,7 +844,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
                     Text('🎧 백색소음 믹서', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
-                    Text('화면 꺼도 재생 유지', style: TextStyle(fontSize: 11, color: Color(0xFF8C7A6B))),
+                    Text('폴더 아이콘으로 음원 교체 가능', style: TextStyle(fontSize: 11, color: Color(0xFF8C7A6B))),
                   ],
                 ),
                 const SizedBox(height: 8),
@@ -809,7 +858,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                       },
                     ),
                     const SizedBox(width: 8),
-                    const SizedBox(width: 64, child: Text('빗소리', style: TextStyle(fontSize: 13))),
+                    SizedBox(
+                      width: 72,
+                      child: Text(_rainLabel, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13)),
+                    ),
                     Expanded(
                       child: Slider(
                         value: _rainVol,
@@ -818,6 +870,11 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                           audioHandler.setRainVolume(v);
                         },
                       ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.folder_open, size: 20),
+                      tooltip: '빗소리 음원 변경',
+                      onPressed: () => _pickAudioFile(true),
                     ),
                   ],
                 ),
@@ -831,7 +888,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                       },
                     ),
                     const SizedBox(width: 8),
-                    const SizedBox(width: 64, child: Text('장작 소리', style: TextStyle(fontSize: 13))),
+                    SizedBox(
+                      width: 72,
+                      child: Text(_fireLabel, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13)),
+                    ),
                     Expanded(
                       child: Slider(
                         value: _fireVol,
@@ -840,6 +900,11 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                           audioHandler.setFireVolume(v);
                         },
                       ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.folder_open, size: 20),
+                      tooltip: '장작 소리 음원 변경',
+                      onPressed: () => _pickAudioFile(false),
                     ),
                   ],
                 ),
@@ -929,9 +994,6 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     );
   }
 
-  // --------------------------------------------------------------------------
-  // 탭 2: 캘린더 (날짜별 공부시간 + 일기 키워드)
-  // --------------------------------------------------------------------------
   Widget _buildCalendarTab() {
     final firstDay = DateTime(_calYear, _calMonth, 1);
     final daysInMonth = DateTime(_calYear, _calMonth + 1, 0).day;
@@ -1057,9 +1119,6 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     );
   }
 
-  // --------------------------------------------------------------------------
-  // 탭 3: AI 음성 일기장
-  // --------------------------------------------------------------------------
   Widget _buildDiaryTab() {
     return ListView(
       padding: const EdgeInsets.all(16),
