@@ -460,7 +460,7 @@ class StudyDiaryApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: '공부 & 보이스 일기',
+      title: '공부 기록',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         useMaterial3: true,
@@ -556,17 +556,25 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
 
   Future<void> _pickAudioFile(bool isRain) async {
     final result = await FilePicker.pickFiles(type: FileType.audio);
-    if (result == null || result.files.single.path == null) return;
-    final path = result.files.single.path!;
-    final name = result.files.single.name;
-    final prefs = await SharedPreferences.getInstance();
+    if (result == null || result.isEmpty) return;
+    final picked = result.first;
+    final srcPath = picked.path;
+    if (srcPath == null) return;
+    final name = picked.name;
 
+    final dbDir = await getDatabasesPath();
+    final ext = p.extension(name);
+    final ts = DateTime.now().millisecondsSinceEpoch;
+    final savedPath = p.join(dbDir, isRain ? 'rain_$ts$ext' : 'fire_$ts$ext');
+    await File(srcPath).copy(savedPath);
+
+    final prefs = await SharedPreferences.getInstance();
     if (isRain) {
-      await audioHandler.setCustomRain(path);
+      await audioHandler.setCustomRain(savedPath);
       await prefs.setString('custom_rain_name', name);
       setState(() => _rainLabel = name);
     } else {
-      await audioHandler.setCustomFire(path);
+      await audioHandler.setCustomFire(savedPath);
       await prefs.setString('custom_fire_name', name);
       setState(() => _fireLabel = name);
     }
@@ -1213,7 +1221,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('공부 & 보이스 일기', style: TextStyle(fontWeight: FontWeight.bold)),
+        title: const Text('공부 기록', style: TextStyle(fontWeight: FontWeight.bold)),
         backgroundColor: const Color(0xFFF4EFEA),
         actions: [
           TextButton(
