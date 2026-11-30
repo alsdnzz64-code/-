@@ -25,7 +25,64 @@ Future<void> main() async {
 }
 
 // ============================================================================
-// 1. 백그라운드 오디오 핸들러 (화면 꺼져도 빗소리 + 장작 소리 동시 재생 유지)
+// 1. 데이터 모델
+// ============================================================================
+class TodoItem {
+  final int id;
+  final String date;
+  final String title;
+  bool isDone;
+  int totalSeconds;
+
+  TodoItem({
+    required this.id,
+    required this.date,
+    required this.title,
+    this.isDone = false,
+    this.totalSeconds = 0,
+  });
+
+  factory TodoItem.fromRow(Map row) => TodoItem(
+        id: row['id'] as int,
+        date: row['date'] as String,
+        title: row['title'] as String,
+        isDone: (row['is_done'] ?? 0) == 1,
+        totalSeconds: (row['total_seconds'] as int?) ?? 0,
+      );
+}
+
+class DiaryEntry {
+  final String date;
+  final String weather;
+  final String keywords;
+  final String rawSpeech;
+  final String diary;
+
+  DiaryEntry({
+    required this.date,
+    required this.weather,
+    required this.keywords,
+    required this.rawSpeech,
+    required this.diary,
+  });
+
+  factory DiaryEntry.fromRow(Map row) => DiaryEntry(
+        date: (row['date'] ?? '').toString(),
+        weather: (row['weather'] ?? '☀️ 맑음').toString(),
+        keywords: (row['keywords'] ?? '').toString(),
+        rawSpeech: (row['raw_speech'] ?? '').toString(),
+        diary: (row['diary'] ?? '').toString(),
+      );
+}
+
+class DiaryResult {
+  final String keywords;
+  final String diary;
+  DiaryResult(this.keywords, this.diary);
+}
+
+// ============================================================================
+// 2. 백그라운드 오디오 핸들러 (화면 꺼져도 빗소리 + 장작 소리 동시 재생)
 // ============================================================================
 class AmbientAudioHandler extends BaseAudioHandler {
   final AudioPlayer _rainPlayer = AudioPlayer();
@@ -134,7 +191,7 @@ class AmbientAudioHandler extends BaseAudioHandler {
 }
 
 // ============================================================================
-// 2. SQLite 데이터베이스 (투두 항목별 공부시간 + AI 일기 통합)
+// 3. SQLite 데이터베이스 (투두 항목별 공부시간 + AI 일기 통합)
 // ============================================================================
 class StudyDiaryDB {
   static Database? _db;
@@ -170,9 +227,10 @@ class StudyDiaryDB {
     return _db!;
   }
 
-  static Future<List>> getTodosByDate(String date) async {
+  static Future<dynamic> getTodosByDate(String date) async {
     final database = await db;
-    return database.query('todos', where: 'date = ?', whereArgs: [date], orderBy: 'id ASC');
+    final rows = await database.query('todos', where: 'date = ?', whereArgs: [date], orderBy: 'id ASC');
+    return rows.map((r) => TodoItem.fromRow(r)).toList();
   }
 
   static Future<int> addTodo(String date, String title) async {
@@ -195,35 +253,36 @@ class StudyDiaryDB {
     await database.delete('todos', where: 'id = ?', whereArgs: [id]);
   }
 
-  static Future> getMonthlyStudyTotals(int year, int month) async {
+  static Future<dynamic> getMonthlyStudyTotals(int year, int month) async {
     final database = await db;
     final prefix = '$year.${month.toString().padLeft(2, '0')}.';
     final rows = await database.rawQuery(
       'SELECT date, SUM(total_seconds) as total FROM todos WHERE date LIKE ? GROUP BY date',
       ['$prefix%'],
     );
-    final result = <String, int>{};
+    final result = {};
     for (final r in rows) {
       result[r['date'] as String] = (r['total'] as int?) ?? 0;
     }
     return result;
   }
 
-  static Future>> getMonthlyDiaries(int year, int month) async {
+  static Future<dynamic> getMonthlyDiaries(int year, int month) async {
     final database = await db;
     final prefix = '$year.${month.toString().padLeft(2, '0')}.';
     final rows = await database.query('diaries', where: 'date LIKE ?', whereArgs: ['$prefix%']);
-    final result = <String, Map<String, dynamic>>{};
+    final result = {};
     for (final r in rows) {
-      result[r['date'] as String] = r;
+      final entry = DiaryEntry.fromRow(r);
+      result[entry.date] = entry;
     }
     return result;
   }
 
-  static Future?> getDiaryByDate(String date) async {
+  static Future<DiaryEntry?> getDiaryByDate(String date) async {
     final database = await db;
     final rows = await database.query('diaries', where: 'date = ?', whereArgs: [date]);
-    return rows.isEmpty ? null : rows.first;
+    return rows.isEmpty ? null : DiaryEntry.fromRow(rows.first);
   }
 
   static Future<void> saveDiary({
@@ -249,7 +308,7 @@ class StudyDiaryDB {
 }
 
 // ============================================================================
-// 3. Gemini API 일기 편집기 (Voice Diary App.py 로직 이식)
+// 4. Gemini API 일기 편집기
 // ============================================================================
 class GeminiDiaryService {
   static const List<String> _models = [
@@ -258,7 +317,7 @@ class GeminiDiaryService {
     'gemini-2.0-flash',
   ];
 
-  static Future> generateDiary({
+  static Future<DiaryResult> generateDiary({
     required String apiKey,
     required String rawSpeech,
     required String dateStr,
@@ -335,7 +394,7 @@ $rawSpeech
               ..writeln(emotions);
           }
 
-          return {'keywords': keywords, 'diary': buffer.toString()};
+          return DiaryResult(keywords, buffer.toString());
         } else {
           lastError = 'HTTP ${res.statusCode}: ${res.body}';
         }
@@ -348,7 +407,7 @@ $rawSpeech
 }
 
 // ============================================================================
-// 4. 유틸 함수 & 메인 앱 UI
+// 5. 유틸 함수 & 메인 앱 UI
 // ============================================================================
 String formatDate(DateTime d) =>
     '${d.year}.${d.month.toString().padLeft(2, '0')}.${d.day.toString().padLeft(2, '0')}';
@@ -400,8 +459,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   int _tabIndex = 0;
   String _selectedDate = formatDate(DateTime.now());
 
-  // 타이머 상태 (실시간 1초 틱 + 백그라운드 시작시각 보정)
-  List> _todos = [];
+  // 타이머 상태
+  List<TodoItem> _todos = [];
   int? _activeTodoId;
   int _baseSeconds = 0;
   DateTime? _sessionStartTime;
@@ -416,8 +475,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   // 캘린더 상태
   int _calYear = DateTime.now().year;
   int _calMonth = DateTime.now().month;
-  Map<String, int> _monthlyTotals = {};
-  Map<String, Map<String, dynamic>> _monthlyDiaries = {};
+  Map _monthlyTotals = {};
+  Map _monthlyDiaries = {};
 
   // 일기 & STT 상태
   final TextEditingController _rawCtrl = TextEditingController();
@@ -450,7 +509,6 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    // 화면이 꺼졌다가 다시 켜질 때(resumed) 경과 시간을 즉시 화면에 반영
     if (state == AppLifecycleState.resumed && _activeTodoId != null) {
       setState(() {});
     }
@@ -473,11 +531,11 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     final diary = await StudyDiaryDB.getDiaryByDate(date);
     setState(() {
       _selectedDate = date;
-      _todos = todos.map((e) => Map<String, dynamic>.from(e)).toList();
-      _weather = diary?['weather'] ?? '☀️ 맑음';
-      _keywordCtrl.text = diary?['keywords'] ?? '';
-      _rawCtrl.text = diary?['raw_speech'] ?? '';
-      _diaryCtrl.text = diary?['diary'] ?? '';
+      _todos = List<TodoItem>.from(todos);
+      _weather = diary?.weather ?? '☀️ 맑음';
+      _keywordCtrl.text = diary?.keywords ?? '';
+      _rawCtrl.text = diary?.rawSpeech ?? '';
+      _diaryCtrl.text = diary?.diary ?? '';
     });
   }
 
@@ -490,12 +548,11 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     });
   }
 
-  int _getTodoCurrentSeconds(Map<String, dynamic> todo) {
-    final id = todo['id'] as int;
-    if (_activeTodoId == id && _sessionStartTime != null) {
+  int _getTodoCurrentSeconds(TodoItem todo) {
+    if (_activeTodoId == todo.id && _sessionStartTime != null) {
       return _baseSeconds + DateTime.now().difference(_sessionStartTime!).inSeconds;
     }
-    return (todo['total_seconds'] as int?) ?? 0;
+    return todo.totalSeconds;
   }
 
   int get _todayTotalSeconds {
@@ -506,16 +563,15 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     return sum;
   }
 
-  Future<void> _toggleTodoTimer(Map<String, dynamic> todo) async {
-    final id = todo['id'] as int;
-    if (_activeTodoId == id) {
+  Future<void> _toggleTodoTimer(TodoItem todo) async {
+    if (_activeTodoId == todo.id) {
       await _pauseActiveTimer();
       return;
     }
     await _pauseActiveTimer();
     setState(() {
-      _activeTodoId = id;
-      _baseSeconds = (todo['total_seconds'] as int?) ?? 0;
+      _activeTodoId = todo.id;
+      _baseSeconds = todo.totalSeconds;
       _sessionStartTime = DateTime.now();
     });
     _uiTimer?.cancel();
@@ -533,7 +589,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
 
     await StudyDiaryDB.updateTodoSeconds(id, elapsed);
     for (final t in _todos) {
-      if (t['id'] == id) t['total_seconds'] = elapsed;
+      if (t.id == id) t.totalSeconds = elapsed;
     }
     setState(() {
       _activeTodoId = null;
@@ -563,7 +619,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     if (title != null && title.isNotEmpty) {
       await StudyDiaryDB.addTodo(_selectedDate, title);
       final todos = await StudyDiaryDB.getTodosByDate(_selectedDate);
-      setState(() => _todos = todos.map((e) => Map<String, dynamic>.from(e)).toList());
+      setState(() => _todos = List<TodoItem>.from(todos));
     }
   }
 
@@ -612,7 +668,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       final studyLines = _todos.isEmpty
           ? '기록된 공부 항목 없음'
           : '총 공부시간: ${formatHms(_todayTotalSeconds)}\n' +
-              _todos.map((t) => '- ${t['title']}: ${formatHms(_getTodoCurrentSeconds(t))}').join('\n');
+              _todos.map((t) => '- ${t.title}: ${formatHms(_getTodoCurrentSeconds(t))}').join('\n');
 
       final res = await GeminiDiaryService.generateDiary(
         apiKey: _apiKey,
@@ -622,8 +678,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         studySummary: studyLines,
       );
       setState(() {
-        _keywordCtrl.text = res['keywords'] ?? '일상';
-        _diaryCtrl.text = res['diary'] ?? '';
+        _keywordCtrl.text = res.keywords;
+        _diaryCtrl.text = res.diary;
       });
     } catch (e) {
       if (mounted) {
@@ -677,14 +733,17 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   // 탭 1: 타이머 + 빗소리/장작 믹서 + 투두리스트
   // --------------------------------------------------------------------------
   Widget _buildStudyTab() {
-    final activeTodo = _activeTodoId == null
-        ? null
-        : _todos.where((t) => t['id'] == _activeTodoId).firstOrNull;
+    TodoItem? activeTodo;
+    for (final t in _todos) {
+      if (t.id == _activeTodoId) {
+        activeTodo = t;
+        break;
+      }
+    }
 
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
-        // 실시간 타이머 카드
         Card(
           elevation: 0,
           color: const Color(0xFF3C2F2F),
@@ -711,7 +770,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                 Text(
                   activeTodo == null
                       ? '아래 투두리스트에서 ▶ 버튼을 눌러 시작하세요'
-                      : '🔥 측정 중: ${activeTodo['title']} (${formatHms(_getTodoCurrentSeconds(activeTodo))})',
+                      : '🔥 측정 중: ${activeTodo.title} (${formatHms(_getTodoCurrentSeconds(activeTodo))})',
                   style: const TextStyle(color: Color(0xFFFFCC80), fontSize: 13),
                 ),
               ],
@@ -720,7 +779,6 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         ),
         const SizedBox(height: 14),
 
-        // 백색소음 믹서 카드
         Card(
           elevation: 0,
           color: const Color(0xFFFFFDF9),
@@ -791,7 +849,6 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         ),
         const SizedBox(height: 14),
 
-        // 투두리스트 헤더
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
@@ -814,8 +871,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
           )
         else
           ..._todos.map((todo) {
-            final isRunning = _activeTodoId == todo['id'];
-            final isDone = (todo['is_done'] ?? 0) == 1;
+            final isRunning = _activeTodoId == todo.id;
             final sec = _getTodoCurrentSeconds(todo);
 
             return Card(
@@ -827,17 +883,17 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
               ),
               child: ListTile(
                 leading: Checkbox(
-                  value: isDone,
+                  value: todo.isDone,
                   onChanged: (v) async {
                     final checked = v ?? false;
-                    await StudyDiaryDB.updateTodoDone(todo['id'], checked);
-                    setState(() => todo['is_done'] = checked ? 1 : 0);
+                    await StudyDiaryDB.updateTodoDone(todo.id, checked);
+                    setState(() => todo.isDone = checked);
                   },
                 ),
                 title: Text(
-                  todo['title'],
+                  todo.title,
                   style: TextStyle(
-                    decoration: isDone ? TextDecoration.lineThrough : null,
+                    decoration: todo.isDone ? TextDecoration.lineThrough : null,
                     fontWeight: isRunning ? FontWeight.bold : FontWeight.normal,
                   ),
                 ),
@@ -858,9 +914,9 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                       color: const Color(0xFF9E4747),
                       onPressed: () async {
                         if (isRunning) await _pauseActiveTimer();
-                        await StudyDiaryDB.deleteTodo(todo['id']);
+                        await StudyDiaryDB.deleteTodo(todo.id);
                         final todos = await StudyDiaryDB.getTodosByDate(_selectedDate);
-                        setState(() => _todos = todos.map((e) => Map<String, dynamic>.from(e)).toList());
+                        setState(() => _todos = List<TodoItem>.from(todos));
                         _loadCalendarData();
                       },
                     ),
@@ -879,7 +935,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   Widget _buildCalendarTab() {
     final firstDay = DateTime(_calYear, _calMonth, 1);
     final daysInMonth = DateTime(_calYear, _calMonth + 1, 0).day;
-    final startOffset = firstDay.weekday % 7; // 일=0 ~ 토=6
+    final startOffset = firstDay.weekday % 7;
     final totalCells = ((startOffset + daysInMonth + 6) ~/ 7) * 7;
 
     return Padding(
@@ -920,11 +976,11 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
               ),
             ],
           ),
-          const Row(
+          Row(
             children: ['일', '월', '화', '수', '목', '금', '토']
                 .map((d) => Expanded(
                       child: Center(
-                        child: Text(d, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
+                        child: Text(d, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
                       ),
                     ))
                 .toList(),
@@ -944,17 +1000,17 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                 if (day < 1 || day > daysInMonth) return const SizedBox.shrink();
 
                 final dateKey = '$_calYear.${_calMonth.toString().padLeft(2, '0')}.${day.toString().padLeft(2, '0')}';
-                final sec = _monthlyTotals[dateKey] ?? 0;
-                final diary = _monthlyDiaries[dateKey];
+                final int sec = (_monthlyTotals[dateKey] as int?) ?? 0;
+                final DiaryEntry? diary = _monthlyDiaries[dateKey] as DiaryEntry?;
                 final isSelected = dateKey == _selectedDate;
 
                 Color bg = const Color(0xFFFFFDF9);
                 if (sec >= 14400) {
-                  bg = const Color(0xFFD7B899); // 4시간 이상
+                  bg = const Color(0xFFD7B899);
                 } else if (sec >= 7200) {
-                  bg = const Color(0xFFEBD9C5); // 2시간 이상
+                  bg = const Color(0xFFEBD9C5);
                 } else if (sec > 0) {
-                  bg = const Color(0xFFF5ECE1); // 기록 있음
+                  bg = const Color(0xFFF5ECE1);
                 }
 
                 return GestureDetector(
@@ -983,7 +1039,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                           ),
                         if (diary != null)
                           Text(
-                            (diary['keywords'] ?? '일기').toString(),
+                            diary.keywords.isEmpty ? '일기' : diary.keywords,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(fontSize: 9, color: Color(0xFF8C7A6B)),
