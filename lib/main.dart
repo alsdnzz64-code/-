@@ -555,7 +555,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   }
 
   Future<void> _pickAudioFile(bool isRain) async {
-    final result = await FilePicker.platform.pickFiles(type: FileType.audio);
+    final result = await FilePicker.pickFiles(type: FileType.audio);
     if (result == null || result.files.single.path == null) return;
     final path = result.files.single.path!;
     final name = result.files.single.name;
