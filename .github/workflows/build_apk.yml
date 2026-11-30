@@ -10,17 +10,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
-
       - uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
 
-      - name: Initialize Flutter Android project, icon & ambient audio
+      - name: Setup Android, Icon & Audio
         run: |
           python3 -m pip install --break-system-packages --quiet pillow
           cp pubspec.yaml pubspec.yaml.bak
@@ -28,113 +26,85 @@ jobs:
           flutter create --org com.study --project-name study_diary --platforms=android .
           mv pubspec.yaml.bak pubspec.yaml
           mv main.dart.bak lib/main.dart
-
-          python3 - << 'EOF'
+          python3 -c '
           import math, os, random, re, shutil, struct, wave
           from PIL import Image, ImageDraw
 
-          # 0. 앱 상단 타이틀도 '공부 기록'으로 통일
           with open("lib/main.dart", "r", encoding="utf-8") as f:
-              dart_code = f.read()
-          dart_code = dart_code.replace("공부 & 보이스 일기", "공부 기록")
+              code = f.read().replace("공부 & 보이스 일기", "공부 기록")
           with open("lib/main.dart", "w", encoding="utf-8") as f:
-              f.write(dart_code)
+              f.write(code)
 
-          # 1. 연필 그림 앱 아이콘 생성 (512px 고해상도 -> 안드로이드 mipmap 전체 적용)
-          S = 2048
+          S = 1024
           bg = Image.new("RGBA", (S, S), (244, 239, 234, 255))
-          bg_draw = ImageDraw.Draw(bg)
-          bg_draw.ellipse([240, 240, S - 240, S - 240], fill=(234, 224, 213, 255))
+          ImageDraw.Draw(bg).ellipse([120, 120, S - 120, S - 120], fill=(234, 224, 213, 255))
+          p = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+          d = ImageDraw.Draw(p)
+          cx, w = S // 2, 80
+          d.rounded_rectangle([cx - w, 190, cx + w, 280], radius=38, fill=(217, 123, 108, 255))
+          d.rectangle([cx - w, 268, cx + w, 322], fill=(184, 176, 168, 255))
+          d.rectangle([cx - w, 288, cx + w, 302], fill=(140, 130, 122, 255))
+          d.rectangle([cx - w, 322, cx - w // 3, 675], fill=(161, 128, 114, 255))
+          d.rectangle([cx - w // 3, 322, cx + w // 3, 675], fill=(141, 110, 99, 255))
+          d.rectangle([cx + w // 3, 322, cx + w, 675], fill=(109, 82, 72, 255))
+          d.polygon([(cx - w, 675), (cx + w, 675), (cx, 845)], fill=(242, 210, 182, 255))
+          tw = int(w * (845 - 780) / (845 - 675))
+          d.polygon([(cx - tw, 780), (cx + tw, 780), (cx, 845)], fill=(60, 47, 47, 255))
+          icon = Image.alpha_composite(bg, p.rotate(-45, resample=Image.BICUBIC)).convert("RGB")
 
-          pencil = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-          d = ImageDraw.Draw(pencil)
-          cx = S // 2
-          w = 160
+          res = "android/app/src/main/res"
+          shutil.rmtree(os.path.join(res, "mipmap-anydpi-v26"), ignore_errors=True)
+          for folder, px in [("mipmap-mdpi", 48), ("mipmap-hdpi", 72), ("mipmap-xhdpi", 96), ("mipmap-xxhdpi", 144), ("mipmap-xxxhdpi", 192)]:
+              td = os.path.join(res, folder)
+              os.makedirs(td, exist_ok=True)
+              r = icon.resize((px, px), Image.LANCZOS)
+              r.save(os.path.join(td, "ic_launcher.png"))
+              r.save(os.path.join(td, "ic_launcher_round.png"))
 
-          # 지우개
-          d.rounded_rectangle([cx - w, 380, cx + w, 560], radius=75, fill=(217, 123, 108, 255))
-          # 금속 밴드
-          d.rectangle([cx - w, 535, cx + w, 645], fill=(184, 176, 168, 255))
-          d.rectangle([cx - w, 575, cx + w, 605], fill=(140, 130, 122, 255))
-          # 연필 나무 몸통 (입체감 3면)
-          d.rectangle([cx - w, 645, cx - w // 3, 1350], fill=(161, 128, 114, 255))
-          d.rectangle([cx - w // 3, 645, cx + w // 3, 1350], fill=(141, 110, 99, 255))
-          d.rectangle([cx + w // 3, 645, cx + w, 1350], fill=(109, 82, 72, 255))
-          # 깎인 나무 원뿔
-          d.polygon([(cx - w, 1350), (cx + w, 1350), (cx, 1690)], fill=(242, 210, 182, 255))
-          # 흑연 연필심
-          tip_w = int(w * (1690 - 1560) / (1690 - 1350))
-          d.polygon([(cx - tip_w, 1560), (cx + tip_w, 1560), (cx, 1690)], fill=(60, 47, 47, 255))
-
-          pencil_rot = pencil.rotate(-45, resample=Image.BICUBIC)
-          final_icon = Image.alpha_composite(bg, pencil_rot).convert("RGB")
-
-          res_dir = "android/app/src/main/res"
-          shutil.rmtree(os.path.join(res_dir, "mipmap-anydpi-v26"), ignore_errors=True)
-          mipmap_sizes = {
-              "mipmap-mdpi": 48,
-              "mipmap-hdpi": 72,
-              "mipmap-xhdpi": 96,
-              "mipmap-xxhdpi": 144,
-              "mipmap-xxxhdpi": 192,
-          }
-          for folder, px in mipmap_sizes.items():
-              target_dir = os.path.join(res_dir, folder)
-              os.makedirs(target_dir, exist_ok=True)
-              resized = final_icon.resize((px, px), Image.LANCZOS)
-              resized.save(os.path.join(target_dir, "ic_launcher.png"))
-              resized.save(os.path.join(target_dir, "ic_launcher_round.png"))
-
-          # 2. 기본 백색소음(.wav) 생성
           os.makedirs("assets/audio", exist_ok=True)
           sr = 22050
-
           def write_wav(path, samples):
               with wave.open(path, "w") as wf:
-                  wf.setnchannels(1)
-                  wf.setsampwidth(2)
-                  wf.setframerate(sr)
-                  frames = bytearray()
-                  for s in samples:
-                      c = max(-0.95, min(0.95, s))
-                      frames.extend(struct.pack("<h", int(c * 32767)))
-                  wf.writeframes(bytes(frames))
+                  wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(sr)
+                  wf.writeframes(b"".join(struct.pack("<h", int(max(-0.95, min(0.95, s)) * 32767)) for s in samples))
 
           n = sr * 8
-          rnd = random.Random(42)
-          prev = 0.0
-          rain = []
+          rnd = random.Random(42); prev = 0.0; rain = []
           for i in range(n):
-              w_val = rnd.uniform(-1.0, 1.0)
-              prev = 0.90 * prev + 0.10 * w_val
-              fade = min(1.0, i / 500.0, (n - i) / 500.0)
-              rain.append(prev * 0.55 * fade)
+              prev = 0.90 * prev + 0.10 * rnd.uniform(-1.0, 1.0)
+              rain.append(prev * 0.55 * min(1.0, i / 500.0, (n - i) / 500.0))
           write_wav("assets/audio/rain.wav", rain)
 
-          rnd = random.Random(99)
-          low = 0.0
-          fire = []
-          crackle_env = 0.0
+          rnd = random.Random(99); low = 0.0; fire = []; env = 0.0
           for i in range(n):
-              w_val = rnd.uniform(-1.0, 1.0)
-              low = 0.97 * low + 0.03 * w_val
-              if rnd.random() < 0.0012:
-                  crackle_env = rnd.uniform(0.4, 0.9)
-              crackle = w_val * crackle_env
-              crackle_env *= 0.96
-              fade = min(1.0, i / 500.0, (n - i) / 500.0)
-              fire.append((low * 0.7 + crackle * 0.6) * fade)
+              w_v = rnd.uniform(-1.0, 1.0)
+              low = 0.97 * low + 0.03 * w_v
+              if rnd.random() < 0.0012: env = rnd.uniform(0.4, 0.9)
+              fire.append((low * 0.7 + w_v * env * 0.6) * min(1.0, i / 500.0, (n - i) / 500.0))
+              env *= 0.96
           write_wav("assets/audio/fire.wav", fire)
 
-          # 3. MainActivity.kt -> AudioServiceActivity 상속
-          main_act = "android/app/src/main/kotlin/com/study/study_diary/MainActivity.kt"
-          with open(main_act, "w", encoding="utf-8") as f:
-              f.write(
-                  "package com.study.study_diary\n"
-                  "import com.ryanheise.audioservice.AudioServiceActivity\n"
-                  "class MainActivity: AudioServiceActivity()\n"
-              )
+          with open("android/app/src/main/kotlin/com/study/study_diary/MainActivity.kt", "w", encoding="utf-8") as f:
+              f.write("package com.study.study_diary\nimport com.ryanheise.audioservice.AudioServiceActivity\nclass MainActivity: AudioServiceActivity()\n")
 
-          # 4. AndroidManifest.xml 앱 이름('공부 기록') 및 권한 설정
-          manifest_path = "android/app/src/main/AndroidManifest.xml"
-          with open(manifest_path,
+          mp = "android/app/src/main/AndroidManifest.xml"
+          with open(mp, "r", encoding="utf-8") as f: xml = f.read()
+          xml = re.sub(r"android:label=\"[^\"]+\"", "android:label=\"공부 기록\"", xml, count=1)
+          perms = "<uses-permission android:name=\"android.permission.INTERNET\"/><uses-permission android:name=\"android.permission.WAKE_LOCK\"/><uses-permission android:name=\"android.permission.FOREGROUND_SERVICE\"/><uses-permission android:name=\"android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK\"/><uses-permission android:name=\"android.permission.RECORD_AUDIO\"/><uses-permission android:name=\"android.permission.POST_NOTIFICATIONS\"/>"
+          svc = "<service android:name=\"com.ryanheise.audioservice.AudioService\" android:foregroundServiceType=\"mediaPlayback\" android:exported=\"true\"><intent-filter><action android:name=\"android.media.browse.MediaBrowserService\"/></intent-filter></service><receiver android:name=\"com.ryanheise.audioservice.MediaButtonReceiver\" android:exported=\"true\"><intent-filter><action android:name=\"android.intent.action.MEDIA_BUTTON\"/></intent-filter></receiver>"
+          qry = "<queries><intent><action android:name=\"android.speech.RecognitionService\"/></intent></queries>"
+          xml = xml.replace("<application", perms + "<application", 1).replace("</application>", svc + "</application>", 1)
+          if "<queries>" not in xml: xml = xml.replace("</manifest>", qry + "</manifest>", 1)
+          with open(mp, "w", encoding="utf-8") as f: f.write(xml)
+          '
+
+      - name: Build APK
+        run: |
+          flutter pub get
+          flutter build apk --release
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: study-diary-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
