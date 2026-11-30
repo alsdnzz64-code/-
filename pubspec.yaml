@@ -16,7 +16,7 @@ dependencies:
   speech_to_text: ^7.0.0
   http: ^1.2.2
   shared_preferences: ^2.3.2
-  file_picker: ^8.1.2
+  file_picker: ^13.4.1
 
 flutter:
   uses-material-design: true
