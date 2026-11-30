@@ -1,0 +1,1132 @@
+import 'dart:async';
+import 'dart:convert';
+import 'package:flutter/material.dart';
+import 'package:just_audio/just_audio.dart';
+import 'package:audio_service/audio_service.dart';
+import 'package:sqflite/sqflite.dart';
+import 'package:path/path.dart' as p;
+import 'package:speech_to_text/speech_to_text.dart' as stt;
+import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
+
+late AmbientAudioHandler audioHandler;
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  audioHandler = await AudioService.init(
+    builder: () => AmbientAudioHandler(),
+    config: const AudioServiceConfig(
+      androidNotificationChannelId: 'com.study.study_diary.audio',
+      androidNotificationChannelName: '공부 백색소음',
+      androidNotificationOngoing: true,
+    ),
+  );
+  runApp(const StudyDiaryApp());
+}
+
+// ============================================================================
+// 1. 백그라운드 오디오 핸들러 (화면 꺼져도 빗소리 + 장작 소리 동시 재생 유지)
+// ============================================================================
+class AmbientAudioHandler extends BaseAudioHandler {
+  final AudioPlayer _rainPlayer = AudioPlayer();
+  final AudioPlayer _firePlayer = AudioPlayer();
+
+  bool isRainOn = false;
+  bool isFireOn = false;
+  double rainVolume = 0.6;
+  double fireVolume = 0.6;
+  bool _initialized = false;
+
+  Future<void> _ensureInit() async {
+    if (_initialized) return;
+    await _rainPlayer.setAsset('assets/audio/rain.wav');
+    await _rainPlayer.setLoopMode(LoopMode.one);
+    await _rainPlayer.setVolume(rainVolume);
+
+    await _firePlayer.setAsset('assets/audio/fire.wav');
+    await _firePlayer.setLoopMode(LoopMode.one);
+    await _firePlayer.setVolume(fireVolume);
+    _initialized = true;
+  }
+
+  Future<void> toggleRain(bool enable) async {
+    await _ensureInit();
+    isRainOn = enable;
+    if (enable) {
+      await _rainPlayer.play();
+    } else {
+      await _rainPlayer.pause();
+    }
+    _syncNotification();
+  }
+
+  Future<void> toggleFire(bool enable) async {
+    await _ensureInit();
+    isFireOn = enable;
+    if (enable) {
+      await _firePlayer.play();
+    } else {
+      await _firePlayer.pause();
+    }
+    _syncNotification();
+  }
+
+  Future<void> setRainVolume(double v) async {
+    rainVolume = v;
+    await _rainPlayer.setVolume(v);
+  }
+
+  Future<void> setFireVolume(double v) async {
+    fireVolume = v;
+    await _firePlayer.setVolume(v);
+  }
+
+  void _syncNotification() {
+    final anyPlaying = isRainOn || isFireOn;
+    final activeLabels = <String>[];
+    if (isRainOn) activeLabels.add('빗소리');
+    if (isFireOn) activeLabels.add('장작 소리');
+
+    mediaItem.add(MediaItem(
+      id: 'study_ambient',
+      title: activeLabels.isEmpty ? '백색소음 일시정지' : activeLabels.join(' + '),
+      artist: '공부 집중 모드 · 화면을 꺼도 재생됩니다',
+    ));
+
+    playbackState.add(playbackState.value.copyWith(
+      controls: anyPlaying
+          ? [MediaControl.pause, MediaControl.stop]
+          : [MediaControl.play, MediaControl.stop],
+      processingState: AudioProcessingState.ready,
+      playing: anyPlaying,
+    ));
+  }
+
+  @override
+  Future<void> play() async {
+    await _ensureInit();
+    if (!isRainOn && !isFireOn) isRainOn = true;
+    if (isRainOn) await _rainPlayer.play();
+    if (isFireOn) await _firePlayer.play();
+    _syncNotification();
+  }
+
+  @override
+  Future<void> pause() async {
+    await _rainPlayer.pause();
+    await _firePlayer.pause();
+    isRainOn = false;
+    isFireOn = false;
+    _syncNotification();
+  }
+
+  @override
+  Future<void> stop() async {
+    await _rainPlayer.stop();
+    await _firePlayer.stop();
+    isRainOn = false;
+    isFireOn = false;
+    playbackState.add(playbackState.value.copyWith(
+      processingState: AudioProcessingState.idle,
+      playing: false,
+    ));
+  }
+}
+
+// ============================================================================
+// 2. SQLite 데이터베이스 (투두 항목별 공부시간 + AI 일기 통합)
+// ============================================================================
+class StudyDiaryDB {
+  static Database? _db;
+
+  static Future<Database> get db async {
+    if (_db != null) return _db!;
+    final path = p.join(await getDatabasesPath(), 'study_diary.db');
+    _db = await openDatabase(
+      path,
+      version: 1,
+      onCreate: (db, version) async {
+        await db.execute('''
+          CREATE TABLE todos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            date TEXT NOT NULL,
+            title TEXT NOT NULL,
+            is_done INTEGER DEFAULT 0,
+            total_seconds INTEGER DEFAULT 0
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE diaries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            date TEXT UNIQUE NOT NULL,
+            weather TEXT,
+            keywords TEXT,
+            raw_speech TEXT,
+            diary TEXT
+          )
+        ''');
+      },
+    );
+    return _db!;
+  }
+
+  static Future<List>> getTodosByDate(String date) async {
+    final database = await db;
+    return database.query('todos', where: 'date = ?', whereArgs: [date], orderBy: 'id ASC');
+  }
+
+  static Future<int> addTodo(String date, String title) async {
+    final database = await db;
+    return database.insert('todos', {'date': date, 'title': title, 'is_done': 0, 'total_seconds': 0});
+  }
+
+  static Future<void> updateTodoDone(int id, bool done) async {
+    final database = await db;
+    await database.update('todos', {'is_done': done ? 1 : 0}, where: 'id = ?', whereArgs: [id]);
+  }
+
+  static Future<void> updateTodoSeconds(int id, int seconds) async {
+    final database = await db;
+    await database.update('todos', {'total_seconds': seconds}, where: 'id = ?', whereArgs: [id]);
+  }
+
+  static Future<void> deleteTodo(int id) async {
+    final database = await db;
+    await database.delete('todos', where: 'id = ?', whereArgs: [id]);
+  }
+
+  static Future> getMonthlyStudyTotals(int year, int month) async {
+    final database = await db;
+    final prefix = '$year.${month.toString().padLeft(2, '0')}.';
+    final rows = await database.rawQuery(
+      'SELECT date, SUM(total_seconds) as total FROM todos WHERE date LIKE ? GROUP BY date',
+      ['$prefix%'],
+    );
+    final result = <String, int>{};
+    for (final r in rows) {
+      result[r['date'] as String] = (r['total'] as int?) ?? 0;
+    }
+    return result;
+  }
+
+  static Future>> getMonthlyDiaries(int year, int month) async {
+    final database = await db;
+    final prefix = '$year.${month.toString().padLeft(2, '0')}.';
+    final rows = await database.query('diaries', where: 'date LIKE ?', whereArgs: ['$prefix%']);
+    final result = <String, Map<String, dynamic>>{};
+    for (final r in rows) {
+      result[r['date'] as String] = r;
+    }
+    return result;
+  }
+
+  static Future?> getDiaryByDate(String date) async {
+    final database = await db;
+    final rows = await database.query('diaries', where: 'date = ?', whereArgs: [date]);
+    return rows.isEmpty ? null : rows.first;
+  }
+
+  static Future<void> saveDiary({
+    required String date,
+    required String weather,
+    required String keywords,
+    required String rawSpeech,
+    required String diary,
+  }) async {
+    final database = await db;
+    await database.insert(
+      'diaries',
+      {
+        'date': date,
+        'weather': weather,
+        'keywords': keywords,
+        'raw_speech': rawSpeech,
+        'diary': diary,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+}
+
+// ============================================================================
+// 3. Gemini API 일기 편집기 (Voice Diary App.py 로직 이식)
+// ============================================================================
+class GeminiDiaryService {
+  static const List<String> _models = [
+    'gemini-2.5-flash',
+    'gemini-2.5-flash-lite',
+    'gemini-2.0-flash',
+  ];
+
+  static Future> generateDiary({
+    required String apiKey,
+    required String rawSpeech,
+    required String dateStr,
+    required String weatherStr,
+    required String studySummary,
+  }) async {
+    final prompt = '''
+너는 사용자가 마이크로 편하게 말한 구어체 내용을 바탕으로, 깔끔하고 자연스러운 한국어 일기를 써주는 전문 편집자야.
+
+[편집 규칙]
+1. 말할 때 섞인 추임새("어...", "음...", "아", "그니까", "하하", "에휴" 등), 말더듬, 반복, 자기수정은 모두 매끄럽게 제거해.
+2. 사용자가 실제로 겪은 사실과 감정, 그리고 아래 제공된 오늘의 공부 기록만 바탕으로 작성하고 없는 내용을 지어내지 마.
+3. 오글거리거나 과장된 미사여구는 빼고, 담백하고 자연스러운 일기체("~했다.", "~였다.", "~것 같다.")로 통일해.
+4. 존댓말("~했어요", "~거든요", "~네요")은 모두 자연스러운 일기체 반말 평서형으로 바꿔.
+5. 아래 JSON 형식으로만 정확히 응답해:
+{
+  "keywords": "오늘의 핵심 키워드 2~3개 (쉼표로 구분)",
+  "events": "오늘 있었던 주요 사건과 공부 흐름을 자연스러운 문단으로 정리 (3~5문장)",
+  "emotions": "오늘 느꼈던 감정, 생각, 다짐을 자연스러운 문단으로 정리 (2~4문장)"
+}
+
+[오늘의 공부 기록]
+$studySummary
+
+[사용자 발화 원문]
+$rawSpeech
+''';
+
+    String? lastError;
+    for (final model in _models) {
+      final url = Uri.parse(
+        'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey',
+      );
+      try {
+        final res = await http.post(
+          url,
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({
+            'contents': [
+              {
+                'parts': [
+                  {'text': prompt}
+                ]
+              }
+            ],
+            'generationConfig': {
+              'responseMimeType': 'application/json',
+              'temperature': 0.4,
+            }
+          }),
+        );
+
+        if (res.statusCode == 200) {
+          final body = jsonDecode(res.body);
+          String text = body['candidates'][0]['content']['parts'][0]['text'] ?? '';
+          text = text.replaceAll(RegExp(r'^```(?:json)?\s*|\s*```$', multiLine: true), '').trim();
+          final parsed = jsonDecode(text);
+          final keywords = (parsed['keywords'] ?? '일상').toString().trim();
+          final events = (parsed['events'] ?? '').toString().trim();
+          final emotions = (parsed['emotions'] ?? '').toString().trim();
+
+          final buffer = StringBuffer()
+            ..writeln('날짜: $dateStr   |   날씨: $weatherStr')
+            ..writeln('키워드: $keywords')
+            ..writeln('──────────────────────────────')
+            ..writeln()
+            ..writeln('[오늘 있었던 일]')
+            ..writeln(events);
+
+          if (emotions.isNotEmpty) {
+            buffer
+              ..writeln()
+              ..writeln('[느꼈던 감정과 생각]')
+              ..writeln(emotions);
+          }
+
+          return {'keywords': keywords, 'diary': buffer.toString()};
+        } else {
+          lastError = 'HTTP ${res.statusCode}: ${res.body}';
+        }
+      } catch (e) {
+        lastError = e.toString();
+      }
+    }
+    throw Exception(lastError ?? 'Gemini API 호출 실패');
+  }
+}
+
+// ============================================================================
+// 4. 유틸 함수 & 메인 앱 UI
+// ============================================================================
+String formatDate(DateTime d) =>
+    '${d.year}.${d.month.toString().padLeft(2, '0')}.${d.day.toString().padLeft(2, '0')}';
+
+String formatHms(int totalSeconds) {
+  final h = totalSeconds ~/ 3600;
+  final m = (totalSeconds % 3600) ~/ 60;
+  final s = totalSeconds % 60;
+  return '${h.toString().padLeft(2, '0')}:${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
+}
+
+String formatShortHm(int totalSeconds) {
+  if (totalSeconds <= 0) return '';
+  final h = totalSeconds ~/ 3600;
+  final m = (totalSeconds % 3600) ~/ 60;
+  if (h > 0) return '${h}h ${m}m';
+  return '${m}m';
+}
+
+class StudyDiaryApp extends StatelessWidget {
+  const StudyDiaryApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: '공부 & 보이스 일기',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        useMaterial3: true,
+        scaffoldBackgroundColor: const Color(0xFFF4EFEA),
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFF8D6E63),
+          surface: const Color(0xFFFFFDF9),
+        ),
+      ),
+      home: const MainShell(),
+    );
+  }
+}
+
+class MainShell extends StatefulWidget {
+  const MainShell({super.key});
+
+  @override
+  State<MainShell> createState() => _MainShellState();
+}
+
+class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
+  int _tabIndex = 0;
+  String _selectedDate = formatDate(DateTime.now());
+
+  // 타이머 상태 (실시간 1초 틱 + 백그라운드 시작시각 보정)
+  List> _todos = [];
+  int? _activeTodoId;
+  int _baseSeconds = 0;
+  DateTime? _sessionStartTime;
+  Timer? _uiTimer;
+
+  // 백색소음 상태
+  bool _rainOn = false;
+  bool _fireOn = false;
+  double _rainVol = 0.6;
+  double _fireVol = 0.6;
+
+  // 캘린더 상태
+  int _calYear = DateTime.now().year;
+  int _calMonth = DateTime.now().month;
+  Map<String, int> _monthlyTotals = {};
+  Map<String, Map<String, dynamic>> _monthlyDiaries = {};
+
+  // 일기 & STT 상태
+  final TextEditingController _rawCtrl = TextEditingController();
+  final TextEditingController _diaryCtrl = TextEditingController();
+  final TextEditingController _keywordCtrl = TextEditingController();
+  String _weather = '☀️ 맑음';
+  String _apiKey = '';
+  bool _isGenerating = false;
+  final stt.SpeechToText _speech = stt.SpeechToText();
+  bool _isListening = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _loadApiKey();
+    _loadDateData(_selectedDate);
+    _loadCalendarData();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _uiTimer?.cancel();
+    _rawCtrl.dispose();
+    _diaryCtrl.dispose();
+    _keywordCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 화면이 꺼졌다가 다시 켜질 때(resumed) 경과 시간을 즉시 화면에 반영
+    if (state == AppLifecycleState.resumed && _activeTodoId != null) {
+      setState(() {});
+    }
+  }
+
+  Future<void> _loadApiKey() async {
+    final prefs = await SharedPreferences.getInstance();
+    setState(() => _apiKey = prefs.getString('gemini_api_key') ?? '');
+  }
+
+  Future<void> _saveApiKey(String key) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('gemini_api_key', key.trim());
+    setState(() => _apiKey = key.trim());
+  }
+
+  Future<void> _loadDateData(String date) async {
+    await _pauseActiveTimer();
+    final todos = await StudyDiaryDB.getTodosByDate(date);
+    final diary = await StudyDiaryDB.getDiaryByDate(date);
+    setState(() {
+      _selectedDate = date;
+      _todos = todos.map((e) => Map<String, dynamic>.from(e)).toList();
+      _weather = diary?['weather'] ?? '☀️ 맑음';
+      _keywordCtrl.text = diary?['keywords'] ?? '';
+      _rawCtrl.text = diary?['raw_speech'] ?? '';
+      _diaryCtrl.text = diary?['diary'] ?? '';
+    });
+  }
+
+  Future<void> _loadCalendarData() async {
+    final totals = await StudyDiaryDB.getMonthlyStudyTotals(_calYear, _calMonth);
+    final diaries = await StudyDiaryDB.getMonthlyDiaries(_calYear, _calMonth);
+    setState(() {
+      _monthlyTotals = totals;
+      _monthlyDiaries = diaries;
+    });
+  }
+
+  int _getTodoCurrentSeconds(Map<String, dynamic> todo) {
+    final id = todo['id'] as int;
+    if (_activeTodoId == id && _sessionStartTime != null) {
+      return _baseSeconds + DateTime.now().difference(_sessionStartTime!).inSeconds;
+    }
+    return (todo['total_seconds'] as int?) ?? 0;
+  }
+
+  int get _todayTotalSeconds {
+    int sum = 0;
+    for (final t in _todos) {
+      sum += _getTodoCurrentSeconds(t);
+    }
+    return sum;
+  }
+
+  Future<void> _toggleTodoTimer(Map<String, dynamic> todo) async {
+    final id = todo['id'] as int;
+    if (_activeTodoId == id) {
+      await _pauseActiveTimer();
+      return;
+    }
+    await _pauseActiveTimer();
+    setState(() {
+      _activeTodoId = id;
+      _baseSeconds = (todo['total_seconds'] as int?) ?? 0;
+      _sessionStartTime = DateTime.now();
+    });
+    _uiTimer?.cancel();
+    _uiTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  Future<void> _pauseActiveTimer() async {
+    if (_activeTodoId == null || _sessionStartTime == null) return;
+    final elapsed = _baseSeconds + DateTime.now().difference(_sessionStartTime!).inSeconds;
+    final id = _activeTodoId!;
+    _uiTimer?.cancel();
+    _uiTimer = null;
+
+    await StudyDiaryDB.updateTodoSeconds(id, elapsed);
+    for (final t in _todos) {
+      if (t['id'] == id) t['total_seconds'] = elapsed;
+    }
+    setState(() {
+      _activeTodoId = null;
+      _sessionStartTime = null;
+      _baseSeconds = 0;
+    });
+    _loadCalendarData();
+  }
+
+  Future<void> _showAddTodoDialog() async {
+    final ctrl = TextEditingController();
+    final title = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('공부 항목 추가'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          decoration: const InputDecoration(hintText: '예: 행정법 기출 2회독, 영어 단어'),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('취소')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, ctrl.text.trim()), child: const Text('추가')),
+        ],
+      ),
+    );
+    if (title != null && title.isNotEmpty) {
+      await StudyDiaryDB.addTodo(_selectedDate, title);
+      final todos = await StudyDiaryDB.getTodosByDate(_selectedDate);
+      setState(() => _todos = todos.map((e) => Map<String, dynamic>.from(e)).toList());
+    }
+  }
+
+  Future<void> _toggleMic() async {
+    if (_isListening) {
+      await _speech.stop();
+      setState(() => _isListening = false);
+      return;
+    }
+    final available = await _speech.initialize();
+    if (!available) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('마이크 권한을 허용해 주세요.')),
+        );
+      }
+      return;
+    }
+    setState(() => _isListening = true);
+    final baseText = _rawCtrl.text.trim();
+    await _speech.listen(
+      localeId: 'ko_KR',
+      onResult: (result) {
+        setState(() {
+          _rawCtrl.text = baseText.isEmpty
+              ? result.recognizedWords
+              : '$baseText ${result.recognizedWords}';
+        });
+      },
+    );
+  }
+
+  Future<void> _generateAIDiary() async {
+    if (_rawCtrl.text.trim().isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('먼저 마이크로 말하거나 오늘 있었던 일을 입력해 주세요.')),
+      );
+      return;
+    }
+    if (_apiKey.isEmpty) {
+      _showApiKeyDialog();
+      return;
+    }
+    setState(() => _isGenerating = true);
+    try {
+      final studyLines = _todos.isEmpty
+          ? '기록된 공부 항목 없음'
+          : '총 공부시간: ${formatHms(_todayTotalSeconds)}\n' +
+              _todos.map((t) => '- ${t['title']}: ${formatHms(_getTodoCurrentSeconds(t))}').join('\n');
+
+      final res = await GeminiDiaryService.generateDiary(
+        apiKey: _apiKey,
+        rawSpeech: _rawCtrl.text.trim(),
+        dateStr: _selectedDate,
+        weatherStr: _weather,
+        studySummary: studyLines,
+      );
+      setState(() {
+        _keywordCtrl.text = res['keywords'] ?? '일상';
+        _diaryCtrl.text = res['diary'] ?? '';
+      });
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('AI 일기 생성 실패: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isGenerating = false);
+    }
+  }
+
+  Future<void> _saveDiary() async {
+    if (_diaryCtrl.text.trim().isEmpty && _rawCtrl.text.trim().isEmpty) return;
+    await StudyDiaryDB.saveDiary(
+      date: _selectedDate,
+      weather: _weather,
+      keywords: _keywordCtrl.text.trim().isEmpty ? '일상' : _keywordCtrl.text.trim(),
+      rawSpeech: _rawCtrl.text.trim(),
+      diary: _diaryCtrl.text.trim().isEmpty ? _rawCtrl.text.trim() : _diaryCtrl.text.trim(),
+    );
+    await _loadCalendarData();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('$_selectedDate 일기가 저장되었습니다.')),
+      );
+    }
+  }
+
+  Future<void> _showApiKeyDialog() async {
+    final ctrl = TextEditingController(text: _apiKey);
+    final res = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Gemini API 키 설정'),
+        content: TextField(
+          controller: ctrl,
+          obscureText: true,
+          decoration: const InputDecoration(hintText: 'Google AI Studio API 키 입력'),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('취소')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, ctrl.text), child: const Text('저장')),
+        ],
+      ),
+    );
+    if (res != null) await _saveApiKey(res);
+  }
+
+  // --------------------------------------------------------------------------
+  // 탭 1: 타이머 + 빗소리/장작 믹서 + 투두리스트
+  // --------------------------------------------------------------------------
+  Widget _buildStudyTab() {
+    final activeTodo = _activeTodoId == null
+        ? null
+        : _todos.where((t) => t['id'] == _activeTodoId).firstOrNull;
+
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        // 실시간 타이머 카드
+        Card(
+          elevation: 0,
+          color: const Color(0xFF3C2F2F),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 22, horizontal: 20),
+            child: Column(
+              children: [
+                Text(
+                  '$_selectedDate · 오늘 총 공부시간',
+                  style: const TextStyle(color: Color(0xFFD7CCC8), fontSize: 13),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  formatHms(_todayTotalSeconds),
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 44,
+                    fontWeight: FontWeight.bold,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  activeTodo == null
+                      ? '아래 투두리스트에서 ▶ 버튼을 눌러 시작하세요'
+                      : '🔥 측정 중: ${activeTodo['title']} (${formatHms(_getTodoCurrentSeconds(activeTodo))})',
+                  style: const TextStyle(color: Color(0xFFFFCC80), fontSize: 13),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 14),
+
+        // 백색소음 믹서 카드
+        Card(
+          elevation: 0,
+          color: const Color(0xFFFFFDF9),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+            side: const BorderSide(color: Color(0xFFE2D9CE)),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text('🎧 백색소음 믹서', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+                    Text('화면 꺼도 재생 유지', style: TextStyle(fontSize: 11, color: Color(0xFF8C7A6B))),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    IconButton.filledTonal(
+                      icon: Icon(_rainOn ? Icons.pause : Icons.water_drop),
+                      onPressed: () async {
+                        setState(() => _rainOn = !_rainOn);
+                        await audioHandler.toggleRain(_rainOn);
+                      },
+                    ),
+                    const SizedBox(width: 8),
+                    const SizedBox(width: 64, child: Text('빗소리', style: TextStyle(fontSize: 13))),
+                    Expanded(
+                      child: Slider(
+                        value: _rainVol,
+                        onChanged: (v) {
+                          setState(() => _rainVol = v);
+                          audioHandler.setRainVolume(v);
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+                Row(
+                  children: [
+                    IconButton.filledTonal(
+                      icon: Icon(_fireOn ? Icons.pause : Icons.local_fire_department),
+                      onPressed: () async {
+                        setState(() => _fireOn = !_fireOn);
+                        await audioHandler.toggleFire(_fireOn);
+                      },
+                    ),
+                    const SizedBox(width: 8),
+                    const SizedBox(width: 64, child: Text('장작 소리', style: TextStyle(fontSize: 13))),
+                    Expanded(
+                      child: Slider(
+                        value: _fireVol,
+                        onChanged: (v) {
+                          setState(() => _fireVol = v);
+                          audioHandler.setFireVolume(v);
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 14),
+
+        // 투두리스트 헤더
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            const Text('📝 투두리스트 & 항목별 시간', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+            FilledButton.tonalIcon(
+              onPressed: _showAddTodoDialog,
+              icon: const Icon(Icons.add, size: 18),
+              label: const Text('항목 추가'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+
+        if (_todos.isEmpty)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 28),
+            child: Center(
+              child: Text('오늘 공부할 항목을 추가해 보세요.', style: TextStyle(color: Color(0xFF8C7A6B))),
+            ),
+          )
+        else
+          ..._todos.map((todo) {
+            final isRunning = _activeTodoId == todo['id'];
+            final isDone = (todo['is_done'] ?? 0) == 1;
+            final sec = _getTodoCurrentSeconds(todo);
+
+            return Card(
+              elevation: 0,
+              color: isRunning ? const Color(0xFFFCE7D2) : const Color(0xFFFFFDF9),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+                side: BorderSide(color: isRunning ? const Color(0xFF8D6E63) : const Color(0xFFE2D9CE)),
+              ),
+              child: ListTile(
+                leading: Checkbox(
+                  value: isDone,
+                  onChanged: (v) async {
+                    final checked = v ?? false;
+                    await StudyDiaryDB.updateTodoDone(todo['id'], checked);
+                    setState(() => todo['is_done'] = checked ? 1 : 0);
+                  },
+                ),
+                title: Text(
+                  todo['title'],
+                  style: TextStyle(
+                    decoration: isDone ? TextDecoration.lineThrough : null,
+                    fontWeight: isRunning ? FontWeight.bold : FontWeight.normal,
+                  ),
+                ),
+                subtitle: Text(
+                  formatHms(sec),
+                  style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()]),
+                ),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    IconButton(
+                      icon: Icon(isRunning ? Icons.pause_circle_filled : Icons.play_circle_fill, size: 32),
+                      color: const Color(0xFF8D6E63),
+                      onPressed: () => _toggleTodoTimer(todo),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.delete_outline, size: 20),
+                      color: const Color(0xFF9E4747),
+                      onPressed: () async {
+                        if (isRunning) await _pauseActiveTimer();
+                        await StudyDiaryDB.deleteTodo(todo['id']);
+                        final todos = await StudyDiaryDB.getTodosByDate(_selectedDate);
+                        setState(() => _todos = todos.map((e) => Map<String, dynamic>.from(e)).toList());
+                        _loadCalendarData();
+                      },
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }),
+      ],
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // 탭 2: 캘린더 (날짜별 공부시간 + 일기 키워드)
+  // --------------------------------------------------------------------------
+  Widget _buildCalendarTab() {
+    final firstDay = DateTime(_calYear, _calMonth, 1);
+    final daysInMonth = DateTime(_calYear, _calMonth + 1, 0).day;
+    final startOffset = firstDay.weekday % 7; // 일=0 ~ 토=6
+    final totalCells = ((startOffset + daysInMonth + 6) ~/ 7) * 7;
+
+    return Padding(
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              IconButton(
+                icon: const Icon(Icons.chevron_left),
+                onPressed: () {
+                  setState(() {
+                    if (_calMonth == 1) {
+                      _calMonth = 12;
+                      _calYear--;
+                    } else {
+                      _calMonth--;
+                    }
+                  });
+                  _loadCalendarData();
+                },
+              ),
+              Text('$_calYear년 $_calMonth월', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+              IconButton(
+                icon: const Icon(Icons.chevron_right),
+                onPressed: () {
+                  setState(() {
+                    if (_calMonth == 12) {
+                      _calMonth = 1;
+                      _calYear++;
+                    } else {
+                      _calMonth++;
+                    }
+                  });
+                  _loadCalendarData();
+                },
+              ),
+            ],
+          ),
+          const Row(
+            children: ['일', '월', '화', '수', '목', '금', '토']
+                .map((d) => Expanded(
+                      child: Center(
+                        child: Text(d, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
+                      ),
+                    ))
+                .toList(),
+          ),
+          const SizedBox(height: 6),
+          Expanded(
+            child: GridView.builder(
+              itemCount: totalCells,
+              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 7,
+                childAspectRatio: 0.78,
+                crossAxisSpacing: 4,
+                mainAxisSpacing: 4,
+              ),
+              itemBuilder: (ctx, idx) {
+                final day = idx - startOffset + 1;
+                if (day < 1 || day > daysInMonth) return const SizedBox.shrink();
+
+                final dateKey = '$_calYear.${_calMonth.toString().padLeft(2, '0')}.${day.toString().padLeft(2, '0')}';
+                final sec = _monthlyTotals[dateKey] ?? 0;
+                final diary = _monthlyDiaries[dateKey];
+                final isSelected = dateKey == _selectedDate;
+
+                Color bg = const Color(0xFFFFFDF9);
+                if (sec >= 14400) {
+                  bg = const Color(0xFFD7B899); // 4시간 이상
+                } else if (sec >= 7200) {
+                  bg = const Color(0xFFEBD9C5); // 2시간 이상
+                } else if (sec > 0) {
+                  bg = const Color(0xFFF5ECE1); // 기록 있음
+                }
+
+                return GestureDetector(
+                  onTap: () async {
+                    await _loadDateData(dateKey);
+                    setState(() => _tabIndex = 0);
+                  },
+                  child: Container(
+                    padding: const EdgeInsets.all(4),
+                    decoration: BoxDecoration(
+                      color: bg,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: isSelected ? const Color(0xFF5D4037) : const Color(0xFFE2D9CE),
+                        width: isSelected ? 2 : 1,
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('$day', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                        if (sec > 0)
+                          Text(
+                            formatShortHm(sec),
+                            style: const TextStyle(fontSize: 10, color: Color(0xFF5D4037), fontWeight: FontWeight.bold),
+                          ),
+                        if (diary != null)
+                          Text(
+                            (diary['keywords'] ?? '일기').toString(),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 9, color: Color(0xFF8C7A6B)),
+                          ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+          const Text('날짜를 누르면 해당 날짜의 투두·공부시간·일기로 이동합니다.', style: TextStyle(fontSize: 12, color: Color(0xFF8C7A6B))),
+        ],
+      ),
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // 탭 3: AI 음성 일기장
+  // --------------------------------------------------------------------------
+  Widget _buildDiaryTab() {
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text('📖 $_selectedDate 일기', style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+            OutlinedButton.icon(
+              onPressed: _showApiKeyDialog,
+              icon: Icon(_apiKey.isEmpty ? Icons.key_off : Icons.auto_awesome, size: 16),
+              label: Text(_apiKey.isEmpty ? 'API 키 설정' : 'AI 연결됨'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            DropdownButton<String>(
+              value: _weather,
+              items: const ['☀️ 맑음', '⛅ 구름조금', '☁️ 흐림', '🌧️ 비', '❄️ 눈', '🌙 밤']
+                  .map((w) => DropdownMenuItem(value: w, child: Text(w)))
+                  .toList(),
+              onChanged: (v) => setState(() => _weather = v ?? '☀️ 맑음'),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: TextField(
+                controller: _keywordCtrl,
+                decoration: const InputDecoration(
+                  labelText: '핵심 키워드',
+                  isDense: true,
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            Expanded(
+              child: FilledButton.tonalIcon(
+                onPressed: _toggleMic,
+                icon: Icon(_isListening ? Icons.stop : Icons.mic),
+                label: Text(_isListening ? '녹음 중지' : '말해서 입력하기'),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: FilledButton.icon(
+                onPressed: _isGenerating ? null : _generateAIDiary,
+                icon: const Icon(Icons.auto_awesome),
+                label: Text(_isGenerating ? '생성 중...' : 'AI 일기 생성'),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        TextField(
+          controller: _rawCtrl,
+          maxLines: 4,
+          decoration: const InputDecoration(
+            labelText: '오늘 있었던 일 (음성 입력 / 메모)',
+            border: OutlineInputBorder(),
+            fillColor: Color(0xFFFFFDF9),
+            filled: true,
+          ),
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          controller: _diaryCtrl,
+          maxLines: 10,
+          decoration: const InputDecoration(
+            labelText: '완성된 일기 (직접 수정 가능)',
+            border: OutlineInputBorder(),
+            fillColor: Color(0xFFFFFDF9),
+            filled: true,
+          ),
+        ),
+        const SizedBox(height: 12),
+        FilledButton.icon(
+          onPressed: _saveDiary,
+          icon: const Icon(Icons.save),
+          label: const Text('일기 저장하기'),
+        ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('공부 & 보이스 일기', style: TextStyle(fontWeight: FontWeight.bold)),
+        backgroundColor: const Color(0xFFF4EFEA),
+        actions: [
+          TextButton(
+            onPressed: () => _loadDateData(formatDate(DateTime.now())),
+            child: const Text('오늘'),
+          ),
+        ],
+      ),
+      body: IndexedStack(
+        index: _tabIndex,
+        children: [
+          _buildStudyTab(),
+          _buildCalendarTab(),
+          _buildDiaryTab(),
+        ],
+      ),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _tabIndex,
+        onDestinationSelected: (i) {
+          setState(() => _tabIndex = i);
+          if (i == 1) _loadCalendarData();
+        },
+        destinations: const [
+          NavigationDestination(icon: Icon(Icons.timer), label: '공부 타이머'),
+          NavigationDestination(icon: Icon(Icons.calendar_month), label: '캘린더'),
+          NavigationDestination(icon: Icon(Icons.menu_book), label: 'AI 일기장'),
+        ],
+      ),
+    );
+  }
+}
