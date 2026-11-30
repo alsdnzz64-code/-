@@ -20,8 +20,9 @@ jobs:
         with:
           channel: 'stable'
 
-      - name: Initialize Flutter Android project & ambient audio
+      - name: Initialize Flutter Android project, icon & ambient audio
         run: |
+          python3 -m pip install --break-system-packages --quiet pillow
           cp pubspec.yaml pubspec.yaml.bak
           cp lib/main.dart main.dart.bak
           flutter create --org com.study --project-name study_diary --platforms=android .
@@ -29,8 +30,62 @@ jobs:
           mv main.dart.bak lib/main.dart
 
           python3 - << 'EOF'
-          import math, os, random, struct, wave
+          import math, os, random, re, shutil, struct, wave
+          from PIL import Image, ImageDraw
 
+          # 0. 앱 상단 타이틀도 '공부 기록'으로 통일
+          with open("lib/main.dart", "r", encoding="utf-8") as f:
+              dart_code = f.read()
+          dart_code = dart_code.replace("공부 & 보이스 일기", "공부 기록")
+          with open("lib/main.dart", "w", encoding="utf-8") as f:
+              f.write(dart_code)
+
+          # 1. 연필 그림 앱 아이콘 생성 (512px 고해상도 -> 안드로이드 mipmap 전체 적용)
+          S = 2048
+          bg = Image.new("RGBA", (S, S), (244, 239, 234, 255))
+          bg_draw = ImageDraw.Draw(bg)
+          bg_draw.ellipse([240, 240, S - 240, S - 240], fill=(234, 224, 213, 255))
+
+          pencil = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+          d = ImageDraw.Draw(pencil)
+          cx = S // 2
+          w = 160
+
+          # 지우개
+          d.rounded_rectangle([cx - w, 380, cx + w, 560], radius=75, fill=(217, 123, 108, 255))
+          # 금속 밴드
+          d.rectangle([cx - w, 535, cx + w, 645], fill=(184, 176, 168, 255))
+          d.rectangle([cx - w, 575, cx + w, 605], fill=(140, 130, 122, 255))
+          # 연필 나무 몸통 (입체감 3면)
+          d.rectangle([cx - w, 645, cx - w // 3, 1350], fill=(161, 128, 114, 255))
+          d.rectangle([cx - w // 3, 645, cx + w // 3, 1350], fill=(141, 110, 99, 255))
+          d.rectangle([cx + w // 3, 645, cx + w, 1350], fill=(109, 82, 72, 255))
+          # 깎인 나무 원뿔
+          d.polygon([(cx - w, 1350), (cx + w, 1350), (cx, 1690)], fill=(242, 210, 182, 255))
+          # 흑연 연필심
+          tip_w = int(w * (1690 - 1560) / (1690 - 1350))
+          d.polygon([(cx - tip_w, 1560), (cx + tip_w, 1560), (cx, 1690)], fill=(60, 47, 47, 255))
+
+          pencil_rot = pencil.rotate(-45, resample=Image.BICUBIC)
+          final_icon = Image.alpha_composite(bg, pencil_rot).convert("RGB")
+
+          res_dir = "android/app/src/main/res"
+          shutil.rmtree(os.path.join(res_dir, "mipmap-anydpi-v26"), ignore_errors=True)
+          mipmap_sizes = {
+              "mipmap-mdpi": 48,
+              "mipmap-hdpi": 72,
+              "mipmap-xhdpi": 96,
+              "mipmap-xxhdpi": 144,
+              "mipmap-xxxhdpi": 192,
+          }
+          for folder, px in mipmap_sizes.items():
+              target_dir = os.path.join(res_dir, folder)
+              os.makedirs(target_dir, exist_ok=True)
+              resized = final_icon.resize((px, px), Image.LANCZOS)
+              resized.save(os.path.join(target_dir, "ic_launcher.png"))
+              resized.save(os.path.join(target_dir, "ic_launcher_round.png"))
+
+          # 2. 기본 백색소음(.wav) 생성
           os.makedirs("assets/audio", exist_ok=True)
           sr = 22050
 
@@ -45,35 +100,33 @@ jobs:
                       frames.extend(struct.pack("<h", int(c * 32767)))
                   wf.writeframes(bytes(frames))
 
-          # 1. 부드러운 빗소리 (8초 루프)
           n = sr * 8
           rnd = random.Random(42)
           prev = 0.0
           rain = []
           for i in range(n):
-              w = rnd.uniform(-1.0, 1.0)
-              prev = 0.90 * prev + 0.10 * w
+              w_val = rnd.uniform(-1.0, 1.0)
+              prev = 0.90 * prev + 0.10 * w_val
               fade = min(1.0, i / 500.0, (n - i) / 500.0)
               rain.append(prev * 0.55 * fade)
           write_wav("assets/audio/rain.wav", rain)
 
-          # 2. 타닥타닥 장작 타는 소리 (8초 루프)
           rnd = random.Random(99)
           low = 0.0
           fire = []
           crackle_env = 0.0
           for i in range(n):
-              w = rnd.uniform(-1.0, 1.0)
-              low = 0.97 * low + 0.03 * w
+              w_val = rnd.uniform(-1.0, 1.0)
+              low = 0.97 * low + 0.03 * w_val
               if rnd.random() < 0.0012:
                   crackle_env = rnd.uniform(0.4, 0.9)
-              crackle = w * crackle_env
+              crackle = w_val * crackle_env
               crackle_env *= 0.96
               fade = min(1.0, i / 500.0, (n - i) / 500.0)
               fire.append((low * 0.7 + crackle * 0.6) * fade)
           write_wav("assets/audio/fire.wav", fire)
 
-          # MainActivity.kt -> AudioServiceActivity 상속으로 변경 (백그라운드 재생 필수)
+          # 3. MainActivity.kt -> AudioServiceActivity 상속
           main_act = "android/app/src/main/kotlin/com/study/study_diary/MainActivity.kt"
           with open(main_act, "w", encoding="utf-8") as f:
               f.write(
@@ -82,59 +135,6 @@ jobs:
                   "class MainActivity: AudioServiceActivity()\n"
               )
 
-          # AndroidManifest.xml 권한 및 포그라운드 서비스 등록
+          # 4. AndroidManifest.xml 앱 이름('공부 기록') 및 권한 설정
           manifest_path = "android/app/src/main/AndroidManifest.xml"
-          with open(manifest_path, "r", encoding="utf-8") as f:
-              xml = f.read()
-
-          perms = """
-            <uses-permission android:name="android.permission.INTERNET"/>
-            <uses-permission android:name="android.permission.WAKE_LOCK"/>
-            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
-            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
-            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
-            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
-          """
-          xml = xml.replace("<application", perms + "\n    <application", 1)
-
-          service_block = """
-            <service android:name="com.ryanheise.audioservice.AudioService"
-                android:foregroundServiceType="mediaPlayback"
-                android:exported="true">
-              <intent-filter>
-                <action android:name="android.media.browse.MediaBrowserService" />
-              </intent-filter>
-            </service>
-            <receiver android:name="com.ryanheise.audioservice.MediaButtonReceiver"
-                android:exported="true">
-              <intent-filter>
-                <action android:name="android.intent.action.MEDIA_BUTTON" />
-              </intent-filter>
-            </receiver>
-          """
-          xml = xml.replace("</application>", service_block + "\n    </application>", 1)
-
-          stt_query = """
-            <queries>
-              <intent>
-                <action android:name="android.speech.RecognitionService" />
-              </intent>
-            </queries>
-          """
-          if "<queries>" not in xml:
-              xml = xml.replace("</manifest>", stt_query + "\n</manifest>", 1)
-
-          with open(manifest_path, "w", encoding="utf-8") as f:
-              f.write(xml)
-          EOF
-
-      - name: Build APK
-        run: |
-          flutter pub get
-          flutter build apk --release
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: study-diary-apk
-          path: build/app/outputs/flutter-apk/app-release.apk
+          with open(manifest_path,
