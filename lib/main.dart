@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:audio_service/audio_service.dart';
 import 'package:sqflite/sqflite.dart';
@@ -19,7 +21,7 @@ Future<void> main() async {
     builder: () => AmbientAudioHandler(),
     config: const AudioServiceConfig(
       androidNotificationChannelId: 'com.study.study_diary.audio',
-      androidNotificationChannelName: '공부 백색소음',
+      androidNotificationChannelName: '공부 타이머 및 백색소음',
       androidNotificationOngoing: true,
     ),
   );
@@ -88,6 +90,7 @@ class AmbientAudioHandler extends BaseAudioHandler {
   bool isFireOn = false;
   double rainVolume = 0.6;
   double fireVolume = 0.6;
+  String? activeStudyTitle;
   bool _initialized = false;
 
   Future<void> _ensureInit() async {
@@ -112,6 +115,11 @@ class AmbientAudioHandler extends BaseAudioHandler {
     await _firePlayer.setLoopMode(LoopMode.one);
     await _firePlayer.setVolume(fireVolume);
     _initialized = true;
+  }
+
+  Future<void> setTimerActive(String? title) async {
+    activeStudyTitle = title;
+    _syncNotification();
   }
 
   Future<void> setCustomRain(String filePath) async {
@@ -175,23 +183,24 @@ class AmbientAudioHandler extends BaseAudioHandler {
   }
 
   void _syncNotification() {
-    final anyPlaying = isRainOn || isFireOn;
+    final anyActive = isRainOn || isFireOn || activeStudyTitle != null;
     final activeLabels = <String>[];
+    if (activeStudyTitle != null) activeLabels.add('⏱️ $activeStudyTitle');
     if (isRainOn) activeLabels.add('빗소리');
     if (isFireOn) activeLabels.add('장작 소리');
 
     mediaItem.add(MediaItem(
       id: 'study_ambient',
-      title: activeLabels.isEmpty ? '백색소음 일시정지' : activeLabels.join(' + '),
-      artist: '공부 집중 모드 · 화면을 꺼도 재생됩니다',
+      title: activeLabels.isEmpty ? '공부 기록 대기 중' : activeLabels.join(' · '),
+      artist: '화면을 꺼도 공부시간과 소리가 유지됩니다',
     ));
 
     playbackState.add(playbackState.value.copyWith(
-      controls: anyPlaying
+      controls: (isRainOn || isFireOn)
           ? [MediaControl.pause, MediaControl.stop]
           : [MediaControl.play, MediaControl.stop],
       processingState: AudioProcessingState.ready,
-      playing: anyPlaying,
+      playing: anyActive,
     ));
   }
 
@@ -337,6 +346,88 @@ class StudyDiaryDB {
       },
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
+  }
+
+  static Future<dynamic> exportAllData(String apiKey) async {
+    final database = await db;
+    final todos = await database.query('todos', orderBy: 'date ASC, id ASC');
+    final diaries = await database.query('diaries', orderBy: 'date ASC');
+    return {
+      'version': 1,
+      'exported_at': DateTime.now().toIso8601String(),
+      'api_key': apiKey,
+      'todos': todos,
+      'diaries': diaries,
+    };
+  }
+
+  static Future<dynamic> importAllData(Map data) async {
+    final database = await db;
+    int todoCount = 0;
+    int diaryCount = 0;
+
+    final todosList = data['todos'];
+    if (todosList is List) {
+      for (final item in todosList) {
+        if (item is! Map) continue;
+        final date = (item['date'] ?? '').toString().trim();
+        final title = (item['title'] ?? '').toString().trim();
+        if (date.isEmpty || title.isEmpty) continue;
+        final isDone = (item['is_done'] ?? 0) == 1 ? 1 : 0;
+        final totalSec = int.tryParse((item['total_seconds'] ?? 0).toString()) ?? 0;
+
+        final existing = await database.query(
+          'todos',
+          where: 'date = ? AND title = ?',
+          whereArgs: [date, title],
+        );
+        if (existing.isEmpty) {
+          await database.insert('todos', {
+            'date': date,
+            'title': title,
+            'is_done': isDone,
+            'total_seconds': totalSec,
+          });
+        } else {
+          final oldId = existing.first['id'] as int;
+          final oldSec = (existing.first['total_seconds'] as int?) ?? 0;
+          final oldDone = (existing.first['is_done'] as int?) ?? 0;
+          await database.update(
+            'todos',
+            {
+              'is_done': (oldDone == 1 || isDone == 1) ? 1 : 0,
+              'total_seconds': totalSec > oldSec ? totalSec : oldSec,
+            },
+            where: 'id = ?',
+            whereArgs: [oldId],
+          );
+        }
+        todoCount++;
+      }
+    }
+
+    final diariesList = data['diaries'];
+    if (diariesList is List) {
+      for (final item in diariesList) {
+        if (item is! Map) continue;
+        final date = (item['date'] ?? '').toString().trim();
+        if (date.isEmpty) continue;
+        await database.insert(
+          'diaries',
+          {
+            'date': date,
+            'weather': (item['weather'] ?? '☀️ 맑음').toString(),
+            'keywords': (item['keywords'] ?? '').toString(),
+            'raw_speech': (item['raw_speech'] ?? '').toString(),
+            'diary': (item['diary'] ?? '').toString(),
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+        diaryCount++;
+      }
+    }
+
+    return {'todos': todoCount, 'diaries': diaryCount};
   }
 }
 
@@ -491,6 +582,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   int _baseSeconds = 0;
   DateTime? _sessionStartTime;
   Timer? _uiTimer;
+  int _tickCounter = 0;
 
   bool _rainOn = false;
   bool _fireOn = false;
@@ -517,9 +609,50 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _loadPrefs();
-    _loadDateData(_selectedDate);
-    _loadCalendarData();
+    _initBootstrap();
+  }
+
+  Future<void> _initBootstrap() async {
+    final prefs = await SharedPreferences.getInstance();
+    setState(() {
+      _apiKey = prefs.getString('gemini_api_key') ?? '';
+      _rainLabel = prefs.getString('custom_rain_name') ?? '빗소리';
+      _fireLabel = prefs.getString('custom_fire_name') ?? '장작 소리';
+    });
+
+    final savedId = prefs.getInt('running_todo_id');
+    final savedDate = prefs.getString('running_todo_date');
+    final savedBase = prefs.getInt('running_base_sec');
+    final savedStartMs = prefs.getInt('running_start_ms');
+
+    if (savedId != null && savedDate != null && savedBase != null && savedStartMs != null) {
+      final startDt = DateTime.fromMillisecondsSinceEpoch(savedStartMs);
+      final recoveredSec = savedBase + DateTime.now().difference(startDt).inSeconds;
+      await StudyDiaryDB.updateTodoSeconds(savedId, recoveredSec);
+      await _loadDateData(savedDate, keepRunningState: true);
+
+      TodoItem? matched;
+      for (final t in _todos) {
+        if (t.id == savedId) {
+          matched = t;
+          break;
+        }
+      }
+      if (matched != null) {
+        setState(() {
+          _activeTodoId = savedId;
+          _baseSeconds = savedBase;
+          _sessionStartTime = startDt;
+        });
+        await audioHandler.setTimerActive(matched.title);
+        _startTicker();
+      } else {
+        await _clearRunningPrefs();
+      }
+    } else {
+      await _loadDateData(_selectedDate);
+    }
+    await _loadCalendarData();
   }
 
   @override
@@ -534,17 +667,42 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed && _activeTodoId != null) {
-      setState(() {});
+    if (_activeTodoId != null && _sessionStartTime != null) {
+      final elapsed = _baseSeconds + DateTime.now().difference(_sessionStartTime!).inSeconds;
+      StudyDiaryDB.updateTodoSeconds(_activeTodoId!, elapsed);
+      if (state == AppLifecycleState.resumed && mounted) {
+        setState(() {});
+      }
     }
   }
 
-  Future<void> _loadPrefs() async {
+  Future<void> _saveRunningPrefs(int id, String date, int baseSec, DateTime startDt) async {
     final prefs = await SharedPreferences.getInstance();
-    setState(() {
-      _apiKey = prefs.getString('gemini_api_key') ?? '';
-      _rainLabel = prefs.getString('custom_rain_name') ?? '빗소리';
-      _fireLabel = prefs.getString('custom_fire_name') ?? '장작 소리';
+    await prefs.setInt('running_todo_id', id);
+    await prefs.setString('running_todo_date', date);
+    await prefs.setInt('running_base_sec', baseSec);
+    await prefs.setInt('running_start_ms', startDt.millisecondsSinceEpoch);
+  }
+
+  Future<void> _clearRunningPrefs() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('running_todo_id');
+    await prefs.remove('running_todo_date');
+    await prefs.remove('running_base_sec');
+    await prefs.remove('running_start_ms');
+  }
+
+  void _startTicker() {
+    _uiTimer?.cancel();
+    _tickCounter = 0;
+    _uiTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      _tickCounter++;
+      if (_tickCounter % 15 == 0 && _activeTodoId != null && _sessionStartTime != null) {
+        final elapsed = _baseSeconds + DateTime.now().difference(_sessionStartTime!).inSeconds;
+        StudyDiaryDB.updateTodoSeconds(_activeTodoId!, elapsed);
+      }
+      setState(() {});
     });
   }
 
@@ -554,9 +712,163 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     setState(() => _apiKey = key.trim());
   }
 
+  // ==========================================================================
+  // 데이터 백업 & 복원 (업데이트 시 투두 · 공부시간 · 일기 그대로 이어받기)
+  // ==========================================================================
+  Future<void> _exportBackupFile() async {
+    await _pauseActiveTimer();
+    try {
+      final data = await StudyDiaryDB.exportAllData(_apiKey);
+      final jsonStr = const JsonEncoder.withIndent('  ').convert(data);
+      final dateTag = formatDate(DateTime.now()).replaceAll('.', '');
+      final bytes = Uint8List.fromList(utf8.encode(jsonStr));
+
+      final savedPath = await FilePicker.saveFile(
+        dialogTitle: '공부 기록 백업 저장',
+        fileName: 'study_backup_$dateTag.json',
+        bytes: bytes,
+      );
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              savedPath != null
+                  ? '백업 파일이 저장되었습니다. 새 앱 설치 후 복원하세요.'
+                  : '백업 저장이 취소되었습니다.',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('백업 저장 오류: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _importBackupFile() async {
+    await _pauseActiveTimer();
+    try {
+      final result = await FilePicker.pickFiles(type: FileType.any);
+      if (result.isEmpty) return;
+      final path = result.first.path;
+      if (path == null) return;
+
+      final content = await File(path).readAsString();
+      final decoded = jsonDecode(content);
+      if (decoded is! Map) {
+        throw Exception('올바른 백업 JSON 파일이 아닙니다.');
+      }
+
+      await _applyImportedMap(decoded);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('복원 실패: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _applyImportedMap(Map decoded) async {
+    final counts = await StudyDiaryDB.importAllData(decoded);
+    final savedKey = (decoded['api_key'] ?? '').toString().trim();
+    if (savedKey.isNotEmpty && _apiKey.isEmpty) {
+      await _saveApiKey(savedKey);
+    }
+    await _loadDateData(_selectedDate, keepRunningState: true);
+    await _loadCalendarData();
+
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('복원 완료! (투두 ${counts['todos']}개, 일기 ${counts['diaries']}개)'),
+        ),
+      );
+    }
+  }
+
+  Future<void> _showBackupRestoreDialog() async {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('데이터 백업 및 복원'),
+        content: const Text(
+          '앱을 새로 설치하기 전에 [파일로 백업]을 눌러 다운로드 폴더에 저장해 두세요.\n\n'
+          '새 버전을 설치한 뒤 [파일에서 복원]을 누르면 이전 투두리스트, 공부시간, 일기가 모두 그대로 이어집니다.',
+          style: TextStyle(fontSize: 13, height: 1.4),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () async {
+              await _pauseActiveTimer();
+              final data = await StudyDiaryDB.exportAllData(_apiKey);
+              final jsonStr = jsonEncode(data);
+              await Clipboard.setData(ClipboardData(text: jsonStr));
+              if (ctx.mounted) Navigator.pop(ctx);
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('백업 데이터가 클립보드에 복사되었습니다.')),
+                );
+              }
+            },
+            child: const Text('텍스트 복사'),
+          ),
+          TextButton(
+            onPressed: () async {
+              final clip = await Clipboard.getData(Clipboard.kTextPlain);
+              final raw = clip?.text?.trim() ?? '';
+              if (ctx.mounted) Navigator.pop(ctx);
+              if (raw.isEmpty) {
+                if (mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('클립보드에 복사된 백업 데이터가 없습니다.')),
+                  );
+                }
+                return;
+              }
+              try {
+                final decoded = jsonDecode(raw);
+                if (decoded is Map) {
+                  await _applyImportedMap(decoded);
+                }
+              } catch (e) {
+                if (mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('클립보드 복원 실패: $e')),
+                  );
+                }
+              }
+            },
+            child: const Text('붙여넣기 복원'),
+          ),
+          OutlinedButton.icon(
+            onPressed: () {
+              Navigator.pop(ctx);
+              _exportBackupFile();
+            },
+            icon: const Icon(Icons.upload_file, size: 18),
+            label: const Text('파일로 백업'),
+          ),
+          FilledButton.icon(
+            onPressed: () {
+              Navigator.pop(ctx);
+              _importBackupFile();
+            },
+            icon: const Icon(Icons.download, size: 18),
+            label: const Text('파일에서 복원'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _pickAudioFile(bool isRain) async {
     final result = await FilePicker.pickFiles(type: FileType.audio);
-    if (result == null || result.isEmpty) return;
+    if (result.isEmpty) return;
     final picked = result.first;
     final srcPath = picked.path;
     if (srcPath == null) return;
@@ -585,8 +897,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _loadDateData(String date) async {
-    await _pauseActiveTimer();
+  Future<void> _loadDateData(String date, {bool keepRunningState = false}) async {
+    if (!keepRunningState) {
+      await _pauseActiveTimer();
+    }
     final todos = await StudyDiaryDB.getTodosByDate(date);
     final diary = await StudyDiaryDB.getDiaryByDate(date);
     setState(() {
@@ -629,15 +943,16 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       return;
     }
     await _pauseActiveTimer();
+    final now = DateTime.now();
+    await _saveRunningPrefs(todo.id, _selectedDate, todo.totalSeconds, now);
+    await audioHandler.setTimerActive(todo.title);
+
     setState(() {
       _activeTodoId = todo.id;
       _baseSeconds = todo.totalSeconds;
-      _sessionStartTime = DateTime.now();
+      _sessionStartTime = now;
     });
-    _uiTimer?.cancel();
-    _uiTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() {});
-    });
+    _startTicker();
   }
 
   Future<void> _pauseActiveTimer() async {
@@ -648,6 +963,9 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     _uiTimer = null;
 
     await StudyDiaryDB.updateTodoSeconds(id, elapsed);
+    await _clearRunningPrefs();
+    await audioHandler.setTimerActive(null);
+
     for (final t in _todos) {
       if (t.id == id) t.totalSeconds = elapsed;
     }
@@ -1224,6 +1542,11 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         title: const Text('공부 기록', style: TextStyle(fontWeight: FontWeight.bold)),
         backgroundColor: const Color(0xFFF4EFEA),
         actions: [
+          TextButton.icon(
+            onPressed: _showBackupRestoreDialog,
+            icon: const Icon(Icons.sync_alt, size: 18),
+            label: const Text('백업/복원'),
+          ),
           TextButton(
             onPressed: () => _loadDateData(formatDate(DateTime.now())),
             child: const Text('오늘'),
