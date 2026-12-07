@@ -537,12 +537,11 @@ String formatHms(int totalSeconds) {
   return '${h.toString().padLeft(2, '0')}:${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
 }
 
-String formatShortHm(int totalSeconds) {
+String formatCalHm(int totalSeconds) {
   if (totalSeconds <= 0) return '';
   final h = totalSeconds ~/ 3600;
   final m = (totalSeconds % 3600) ~/ 60;
-  if (h > 0) return '${h}h ${m}m';
-  return '${m}m';
+  return '$h:${m.toString().padLeft(2, '0')}';
 }
 
 class StudyDiaryApp extends StatelessWidget {
@@ -712,9 +711,6 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     setState(() => _apiKey = key.trim());
   }
 
-  // ==========================================================================
-  // 데이터 백업 & 복원 (업데이트 시 투두 · 공부시간 · 일기 그대로 이어받기)
-  // ==========================================================================
   Future<void> _exportBackupFile() async {
     await _pauseActiveTimer();
     try {
@@ -903,10 +899,13 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     }
     final todos = await StudyDiaryDB.getTodosByDate(date);
     final diary = await StudyDiaryDB.getDiaryByDate(date);
+    const weatherOptions = ['☀️ 맑음', '⛅ 구름조금', '☁️ 흐림', '🌧️ 비', '❄️ 눈', '🌙 밤'];
+    final loadedWeather = diary?.weather ?? '☀️ 맑음';
+
     setState(() {
       _selectedDate = date;
       _todos = List<TodoItem>.from(todos);
-      _weather = diary?.weather ?? '☀️ 맑음';
+      _weather = weatherOptions.contains(loadedWeather) ? loadedWeather : '☀️ 맑음';
       _keywordCtrl.text = diary?.keywords ?? '';
       _rawCtrl.text = diary?.rawSpeech ?? '';
       _diaryCtrl.text = diary?.diary ?? '';
@@ -1422,8 +1421,13 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                         Text('$day', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
                         if (sec > 0)
                           Text(
-                            formatShortHm(sec),
-                            style: const TextStyle(fontSize: 10, color: Color(0xFF5D4037), fontWeight: FontWeight.bold),
+                            formatCalHm(sec),
+                            style: const TextStyle(
+                              fontSize: 10,
+                              color: Color(0xFF5D4037),
+                              fontWeight: FontWeight.bold,
+                              fontFeatures: [FontFeature.tabularFigures()],
+                            ),
                           ),
                         if (diary != null)
                           Text(
@@ -1466,7 +1470,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
             DropdownButton<String>(
               value: _weather,
               items: const ['☀️ 맑음', '⛅ 구름조금', '☁️ 흐림', '🌧️ 비', '❄️ 눈', '🌙 밤']
-                  .map((w) => DropdownMenuItem(value: w, child: Text(w)))
+                  .map((w) => DropdownMenuItem<String>(value: w, child: Text(w)))
                   .toList(),
               onChanged: (v) => setState(() => _weather = v ?? '☀️ 맑음'),
             ),
