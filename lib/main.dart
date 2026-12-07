@@ -23,6 +23,7 @@ Future<void> main() async {
       androidNotificationChannelId: 'com.study.study_diary.audio',
       androidNotificationChannelName: '공부 타이머 및 백색소음',
       androidNotificationOngoing: true,
+      androidStopForegroundOnPause: false,
     ),
   );
   runApp(const StudyDiaryApp());
@@ -85,12 +86,14 @@ class DiaryResult {
 class AmbientAudioHandler extends BaseAudioHandler {
   final AudioPlayer _rainPlayer = AudioPlayer();
   final AudioPlayer _firePlayer = AudioPlayer();
+  final AudioPlayer _keepAlivePlayer = AudioPlayer();
 
   bool isRainOn = false;
   bool isFireOn = false;
   double rainVolume = 0.6;
   double fireVolume = 0.6;
   String? activeStudyTitle;
+  String activeStudyTime = '';
   bool _initialized = false;
 
   Future<void> _ensureInit() async {
@@ -114,11 +117,35 @@ class AmbientAudioHandler extends BaseAudioHandler {
     }
     await _firePlayer.setLoopMode(LoopMode.one);
     await _firePlayer.setVolume(fireVolume);
+
+    await _keepAlivePlayer.setAsset('assets/audio/silence.wav');
+    await _keepAlivePlayer.setLoopMode(LoopMode.one);
+    await _keepAlivePlayer.setVolume(0.01);
+
     _initialized = true;
   }
 
-  Future<void> setTimerActive(String? title) async {
+  Future<void> _updateKeepAlive() async {
+    await _ensureInit();
+    if (isRainOn || isFireOn) {
+      if (_keepAlivePlayer.playing) {
+        await _keepAlivePlayer.pause();
+      }
+    } else if (activeStudyTitle != null) {
+      if (!_keepAlivePlayer.playing) {
+        await _keepAlivePlayer.play();
+      }
+    } else {
+      if (_keepAlivePlayer.playing) {
+        await _keepAlivePlayer.pause();
+      }
+    }
+  }
+
+  Future<void> setTimerStatus(String? title, String timeStr) async {
     activeStudyTitle = title;
+    activeStudyTime = timeStr;
+    await _updateKeepAlive();
     _syncNotification();
   }
 
@@ -158,6 +185,7 @@ class AmbientAudioHandler extends BaseAudioHandler {
     } else {
       await _rainPlayer.pause();
     }
+    await _updateKeepAlive();
     _syncNotification();
   }
 
@@ -169,6 +197,7 @@ class AmbientAudioHandler extends BaseAudioHandler {
     } else {
       await _firePlayer.pause();
     }
+    await _updateKeepAlive();
     _syncNotification();
   }
 
@@ -185,12 +214,15 @@ class AmbientAudioHandler extends BaseAudioHandler {
   void _syncNotification() {
     final anyActive = isRainOn || isFireOn || activeStudyTitle != null;
     final activeLabels = <String>[];
-    if (activeStudyTitle != null) activeLabels.add('⏱️ $activeStudyTitle');
+    if (activeStudyTitle != null) {
+      activeLabels.add('⏱️ $activeStudyTitle ($activeStudyTime)');
+    }
     if (isRainOn) activeLabels.add('빗소리');
     if (isFireOn) activeLabels.add('장작 소리');
 
     mediaItem.add(MediaItem(
       id: 'study_ambient',
+      album: '공부 기록',
       title: activeLabels.isEmpty ? '공부 기록 대기 중' : activeLabels.join(' · '),
       artist: '화면을 꺼도 공부시간과 소리가 유지됩니다',
     ));
@@ -210,6 +242,7 @@ class AmbientAudioHandler extends BaseAudioHandler {
     if (!isRainOn && !isFireOn) isRainOn = true;
     if (isRainOn) await _rainPlayer.play();
     if (isFireOn) await _firePlayer.play();
+    await _updateKeepAlive();
     _syncNotification();
   }
 
@@ -219,6 +252,7 @@ class AmbientAudioHandler extends BaseAudioHandler {
     await _firePlayer.pause();
     isRainOn = false;
     isFireOn = false;
+    await _updateKeepAlive();
     _syncNotification();
   }
 
@@ -226,6 +260,7 @@ class AmbientAudioHandler extends BaseAudioHandler {
   Future<void> stop() async {
     await _rainPlayer.stop();
     await _firePlayer.stop();
+    await _keepAlivePlayer.stop();
     isRainOn = false;
     isFireOn = false;
     playbackState.add(playbackState.value.copyWith(
@@ -346,6 +381,11 @@ class StudyDiaryDB {
       },
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
+  }
+
+  static Future<void> deleteDiary(String date) async {
+    final database = await db;
+    await database.delete('diaries', where: 'date = ?', whereArgs: [date]);
   }
 
   static Future<dynamic> exportAllData(String apiKey) async {
@@ -643,7 +683,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
           _baseSeconds = savedBase;
           _sessionStartTime = startDt;
         });
-        await audioHandler.setTimerActive(matched.title);
+        await audioHandler.setTimerStatus(matched.title, formatCalHm(recoveredSec));
         _startTicker();
       } else {
         await _clearRunningPrefs();
@@ -697,9 +737,19 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     _uiTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
       _tickCounter++;
-      if (_tickCounter % 15 == 0 && _activeTodoId != null && _sessionStartTime != null) {
+      if (_tickCounter % 10 == 0 && _activeTodoId != null && _sessionStartTime != null) {
         final elapsed = _baseSeconds + DateTime.now().difference(_sessionStartTime!).inSeconds;
         StudyDiaryDB.updateTodoSeconds(_activeTodoId!, elapsed);
+        String? activeTitle;
+        for (final t in _todos) {
+          if (t.id == _activeTodoId) {
+            activeTitle = t.title;
+            break;
+          }
+        }
+        if (activeTitle != null) {
+          audioHandler.setTimerStatus(activeTitle, formatCalHm(elapsed));
+        }
       }
       setState(() {});
     });
@@ -944,7 +994,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     await _pauseActiveTimer();
     final now = DateTime.now();
     await _saveRunningPrefs(todo.id, _selectedDate, todo.totalSeconds, now);
-    await audioHandler.setTimerActive(todo.title);
+    await audioHandler.setTimerStatus(todo.title, formatCalHm(todo.totalSeconds));
 
     setState(() {
       _activeTodoId = todo.id;
@@ -963,7 +1013,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
 
     await StudyDiaryDB.updateTodoSeconds(id, elapsed);
     await _clearRunningPrefs();
-    await audioHandler.setTimerActive(null);
+    await audioHandler.setTimerStatus(null, '');
 
     for (final t in _todos) {
       if (t.id == id) t.totalSeconds = elapsed;
@@ -997,6 +1047,43 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       await StudyDiaryDB.addTodo(_selectedDate, title);
       final todos = await StudyDiaryDB.getTodosByDate(_selectedDate);
       setState(() => _todos = List<TodoItem>.from(todos));
+    }
+  }
+
+  Future<void> _confirmAndDeleteTodo(TodoItem todo, bool isRunning) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('항목 삭제 확인'),
+        content: Text(
+          "'${todo.title}' 항목을 정말 삭제하시겠습니까?\n"
+          '기록된 공부시간(${formatHms(_getTodoCurrentSeconds(todo))})도 함께 삭제됩니다.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('취소'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFF9E4747),
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('삭제'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    if (isRunning) await _pauseActiveTimer();
+    await StudyDiaryDB.deleteTodo(todo.id);
+    final todos = await StudyDiaryDB.getTodosByDate(_selectedDate);
+    setState(() => _todos = List<TodoItem>.from(todos));
+    await _loadCalendarData();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text("'${todo.title}' 항목이 삭제되었습니다.")),
+      );
     }
   }
 
@@ -1082,6 +1169,42 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('$_selectedDate 일기가 저장되었습니다.')),
+      );
+    }
+  }
+
+  Future<void> _confirmAndDeleteDiary() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('일기 삭제 확인'),
+        content: Text('$_selectedDate 날짜의 일기를 정말 삭제하시겠습니까?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('취소'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFF9E4747),
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('삭제'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    await StudyDiaryDB.deleteDiary(_selectedDate);
+    setState(() {
+      _keywordCtrl.clear();
+      _rawCtrl.clear();
+      _diaryCtrl.clear();
+    });
+    await _loadCalendarData();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('$_selectedDate 일기가 삭제되었습니다.')),
       );
     }
   }
@@ -1302,13 +1425,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                     IconButton(
                       icon: const Icon(Icons.delete_outline, size: 20),
                       color: const Color(0xFF9E4747),
-                      onPressed: () async {
-                        if (isRunning) await _pauseActiveTimer();
-                        await StudyDiaryDB.deleteTodo(todo.id);
-                        final todos = await StudyDiaryDB.getTodosByDate(_selectedDate);
-                        setState(() => _todos = List<TodoItem>.from(todos));
-                        _loadCalendarData();
-                      },
+                      onPressed: () => _confirmAndDeleteTodo(todo, isRunning),
                     ),
                   ],
                 ),
@@ -1470,7 +1587,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
             DropdownButton<String>(
               value: _weather,
               items: const ['☀️ 맑음', '⛅ 구름조금', '☁️ 흐림', '🌧️ 비', '❄️ 눈', '🌙 밤']
-                  .map((w) => DropdownMenuItem<String>(value: w, child: Text(w)))
+                  .map((w) => DropdownMenuItem(value: w, child: Text(w)))
                   .toList(),
               onChanged: (v) => setState(() => _weather = v ?? '☀️ 맑음'),
             ),
@@ -1530,10 +1647,22 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
           ),
         ),
         const SizedBox(height: 12),
-        FilledButton.icon(
-          onPressed: _saveDiary,
-          icon: const Icon(Icons.save),
-          label: const Text('일기 저장하기'),
+        Row(
+          children: [
+            Expanded(
+              child: FilledButton.icon(
+                onPressed: _saveDiary,
+                icon: const Icon(Icons.save),
+                label: const Text('일기 저장하기'),
+              ),
+            ),
+            const SizedBox(width: 8),
+            OutlinedButton.icon(
+              onPressed: _confirmAndDeleteDiary,
+              icon: const Icon(Icons.delete_outline, color: Color(0xFF9E4747)),
+              label: const Text('삭제', style: TextStyle(color: Color(0xFF9E4747))),
+            ),
+          ],
         ),
       ],
     );
