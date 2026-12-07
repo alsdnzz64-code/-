@@ -30,11 +30,6 @@ jobs:
           import math, os, random, re, shutil, struct, wave
           from PIL import Image, ImageDraw
 
-          with open("lib/main.dart", "r", encoding="utf-8") as f:
-              code = f.read().replace("공부 & 보이스 일기", "공부 기록")
-          with open("lib/main.dart", "w", encoding="utf-8") as f:
-              f.write(code)
-
           S = 1024
           bg = Image.new("RGBA", (S, S), (244, 239, 234, 255))
           ImageDraw.Draw(bg).ellipse([120, 120, S - 120, S - 120], fill=(234, 224, 213, 255))
@@ -83,15 +78,36 @@ jobs:
               fire.append((low * 0.7 + w_v * env * 0.6) * min(1.0, i / 500.0, (n - i) / 500.0))
               env *= 0.96
           write_wav("assets/audio/fire.wav", fire)
+          write_wav("assets/audio/silence.wav", [0.0] * sr)
 
+          kt = """package com.study.study_diary
+          import android.Manifest
+          import android.content.pm.PackageManager
+          import android.os.Build
+          import android.os.Bundle
+          import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
+          import com.ryanheise.audioservice.AudioServiceActivity
+
+          class MainActivity: AudioServiceActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                          ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
+                      }
+                  }
+              }
+          }
+          """
           with open("android/app/src/main/kotlin/com/study/study_diary/MainActivity.kt", "w", encoding="utf-8") as f:
-              f.write("package com.study.study_diary\nimport com.ryanheise.audioservice.AudioServiceActivity\nclass MainActivity: AudioServiceActivity()\n")
+              f.write("\n".join(line.lstrip() for line in kt.strip().splitlines()) + "\n")
 
           mp = "android/app/src/main/AndroidManifest.xml"
           with open(mp, "r", encoding="utf-8") as f: xml = f.read()
           xml = re.sub(r"android:label=\"[^\"]+\"", "android:label=\"공부 기록\"", xml, count=1)
           perms = "<uses-permission android:name=\"android.permission.INTERNET\"/><uses-permission android:name=\"android.permission.WAKE_LOCK\"/><uses-permission android:name=\"android.permission.FOREGROUND_SERVICE\"/><uses-permission android:name=\"android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK\"/><uses-permission android:name=\"android.permission.RECORD_AUDIO\"/><uses-permission android:name=\"android.permission.POST_NOTIFICATIONS\"/>"
-          svc = "<service android:name=\"com.ryanheise.audioservice.AudioService\" android:foregroundServiceType=\"mediaPlayback\" android:exported=\"true\"><intent-filter><action android:name=\"android.media.browse.MediaBrowserService\"/></intent-filter></service><receiver android:name=\"com.ryanheise.audioservice.MediaButtonReceiver\" android:exported=\"true\"><intent-filter><action android:name=\"android.intent.action.MEDIA_BUTTON\"/></intent-filter></receiver>"
+          svc = "<service android:name=\"com.ryanheise.audioservice.AudioService\" android:foregroundServiceType=\"mediaPlayback\" android:stopWithTask=\"false\" android:exported=\"true\"><intent-filter><action android:name=\"android.media.browse.MediaBrowserService\"/></intent-filter></service><receiver android:name=\"com.ryanheise.audioservice.MediaButtonReceiver\" android:exported=\"true\"><intent-filter><action android:name=\"android.intent.action.MEDIA_BUTTON\"/></intent-filter></receiver>"
           qry = "<queries><intent><action android:name=\"android.speech.RecognitionService\"/></intent></queries>"
           xml = xml.replace("<application", perms + "<application", 1).replace("</application>", svc + "</application>", 1)
           if "<queries>" not in xml: xml = xml.replace("</manifest>", qry + "</manifest>", 1)
