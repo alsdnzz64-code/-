@@ -23,7 +23,6 @@ Future<void> main() async {
       androidNotificationChannelId: 'com.study.study_diary.audio',
       androidNotificationChannelName: '공부 타이머 및 백색소음',
       androidNotificationOngoing: true,
-      androidStopForegroundOnPause: false,
     ),
   );
   runApp(const StudyDiaryApp());
