@@ -94,6 +94,56 @@ class AmbientAudioHandler extends BaseAudioHandler {
   String? activeStudyTitle;
   String activeStudyTime = '';
   bool _initialized = false;
+  bool _keepAliveReady = false;
+
+  Future<String> _createKeepAliveWavFile() async {
+    final dbDir = await getDatabasesPath();
+    final file = File(p.join(dbDir, 'keep_alive_dither.wav'));
+    if (file.existsSync() && file.lengthSync() > 100) {
+      return file.path;
+    }
+    const sampleRate = 22050;
+    const numSamples = sampleRate;
+    const dataSize = numSamples * 2;
+    final byteData = ByteData(44 + dataSize);
+
+    // RIFF header
+    byteData.setUint8(0, 0x52);
+    byteData.setUint8(1, 0x49);
+    byteData.setUint8(2, 0x46);
+    byteData.setUint8(3, 0x46);
+    byteData.setUint32(4, 36 + dataSize, Endian.little);
+    byteData.setUint8(8, 0x57);
+    byteData.setUint8(9, 0x41);
+    byteData.setUint8(10, 0x56);
+    byteData.setUint8(11, 0x45);
+
+    // fmt subchunk
+    byteData.setUint8(12, 0x66);
+    byteData.setUint8(13, 0x6D);
+    byteData.setUint8(14, 0x74);
+    byteData.setUint8(15, 0x20);
+    byteData.setUint32(16, 16, Endian.little);
+    byteData.setUint16(20, 1, Endian.little);
+    byteData.setUint16(22, 1, Endian.little);
+    byteData.setUint32(24, sampleRate, Endian.little);
+    byteData.setUint32(28, sampleRate * 2, Endian.little);
+    byteData.setUint16(32, 2, Endian.little);
+    byteData.setUint16(34, 16, Endian.little);
+
+    // data subchunk
+    byteData.setUint8(36, 0x64);
+    byteData.setUint8(37, 0x61);
+    byteData.setUint8(38, 0x74);
+    byteData.setUint8(39, 0x61);
+    byteData.setUint32(40, dataSize, Endian.little);
+
+    for (int i = 0; i < numSamples; i++) {
+      byteData.setInt16(44 + i * 2, i.isEven ? 1 : -1, Endian.little);
+    }
+    await file.writeAsBytes(byteData.buffer.asUint8List(), flush: true);
+    return file.path;
+  }
 
   Future<void> _ensureInit() async {
     if (_initialized) return;
@@ -101,31 +151,42 @@ class AmbientAudioHandler extends BaseAudioHandler {
     final customRain = prefs.getString('custom_rain_path');
     final customFire = prefs.getString('custom_fire_path');
 
-    if (customRain != null && File(customRain).existsSync()) {
-      await _rainPlayer.setFilePath(customRain);
-    } else {
-      await _rainPlayer.setAsset('assets/audio/rain.wav');
-    }
-    await _rainPlayer.setLoopMode(LoopMode.one);
-    await _rainPlayer.setVolume(rainVolume);
+    try {
+      if (customRain != null && File(customRain).existsSync()) {
+        await _rainPlayer.setFilePath(customRain);
+      } else {
+        await _rainPlayer.setAsset('assets/audio/rain.wav');
+      }
+      await _rainPlayer.setLoopMode(LoopMode.one);
+      await _rainPlayer.setVolume(rainVolume);
+    } catch (_) {}
 
-    if (customFire != null && File(customFire).existsSync()) {
-      await _firePlayer.setFilePath(customFire);
-    } else {
-      await _firePlayer.setAsset('assets/audio/fire.wav');
-    }
-    await _firePlayer.setLoopMode(LoopMode.one);
-    await _firePlayer.setVolume(fireVolume);
+    try {
+      if (customFire != null && File(customFire).existsSync()) {
+        await _firePlayer.setFilePath(customFire);
+      } else {
+        await _firePlayer.setAsset('assets/audio/fire.wav');
+      }
+      await _firePlayer.setLoopMode(LoopMode.one);
+      await _firePlayer.setVolume(fireVolume);
+    } catch (_) {}
 
-    await _keepAlivePlayer.setAsset('assets/audio/silence.wav');
-    await _keepAlivePlayer.setLoopMode(LoopMode.one);
-    await _keepAlivePlayer.setVolume(0.01);
+    try {
+      final wavPath = await _createKeepAliveWavFile();
+      await _keepAlivePlayer.setFilePath(wavPath);
+      await _keepAlivePlayer.setLoopMode(LoopMode.one);
+      await _keepAlivePlayer.setVolume(0.05);
+      _keepAliveReady = true;
+    } catch (_) {
+      _keepAliveReady = false;
+    }
 
     _initialized = true;
   }
 
   Future<void> _updateKeepAlive() async {
     await _ensureInit();
+    if (!_keepAliveReady) return;
     if (isRainOn || isFireOn) {
       if (_keepAlivePlayer.playing) {
         await _keepAlivePlayer.pause();
@@ -259,7 +320,9 @@ class AmbientAudioHandler extends BaseAudioHandler {
   Future<void> stop() async {
     await _rainPlayer.stop();
     await _firePlayer.stop();
-    await _keepAlivePlayer.stop();
+    if (_keepAliveReady) {
+      await _keepAlivePlayer.stop();
+    }
     isRainOn = false;
     isFireOn = false;
     playbackState.add(playbackState.value.copyWith(
@@ -682,7 +745,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
           _baseSeconds = savedBase;
           _sessionStartTime = startDt;
         });
-        await audioHandler.setTimerStatus(matched.title, formatCalHm(recoveredSec));
+        await audioHandler.setTimerStatus(matched.title, formatHms(recoveredSec));
         _startTicker();
       } else {
         await _clearRunningPrefs();
@@ -736,18 +799,22 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     _uiTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
       _tickCounter++;
-      if (_tickCounter % 10 == 0 && _activeTodoId != null && _sessionStartTime != null) {
+      if (_activeTodoId != null && _sessionStartTime != null) {
         final elapsed = _baseSeconds + DateTime.now().difference(_sessionStartTime!).inSeconds;
-        StudyDiaryDB.updateTodoSeconds(_activeTodoId!, elapsed);
-        String? activeTitle;
-        for (final t in _todos) {
-          if (t.id == _activeTodoId) {
-            activeTitle = t.title;
-            break;
-          }
+        if (_tickCounter % 10 == 0) {
+          StudyDiaryDB.updateTodoSeconds(_activeTodoId!, elapsed);
         }
-        if (activeTitle != null) {
-          audioHandler.setTimerStatus(activeTitle, formatCalHm(elapsed));
+        if (_tickCounter % 5 == 0) {
+          String? activeTitle;
+          for (final t in _todos) {
+            if (t.id == _activeTodoId) {
+              activeTitle = t.title;
+              break;
+            }
+          }
+          if (activeTitle != null) {
+            audioHandler.setTimerStatus(activeTitle, formatHms(elapsed));
+          }
         }
       }
       setState(() {});
@@ -993,7 +1060,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     await _pauseActiveTimer();
     final now = DateTime.now();
     await _saveRunningPrefs(todo.id, _selectedDate, todo.totalSeconds, now);
-    await audioHandler.setTimerStatus(todo.title, formatCalHm(todo.totalSeconds));
+    await audioHandler.setTimerStatus(todo.title, formatHms(todo.totalSeconds));
 
     setState(() {
       _activeTodoId = todo.id;
@@ -1586,7 +1653,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
             DropdownButton<String>(
               value: _weather,
               items: const ['☀️ 맑음', '⛅ 구름조금', '☁️ 흐림', '🌧️ 비', '❄️ 눈', '🌙 밤']
-                  .map((w) => DropdownMenuItem(value: w, child: Text(w)))
+                  .map((w) => DropdownMenuItem<String>(value: w, child: Text(w)))
                   .toList(),
               onChanged: (v) => setState(() => _weather = v ?? '☀️ 맑음'),
             ),
